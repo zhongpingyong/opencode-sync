@@ -14,7 +14,14 @@ test("run reports non-zero exit without throwing", async () => {
 })
 test("run rejects with a clear message when the binary is missing", async () => {
   const missing = "ocsync-no-such-binary-7f3a9"
-  await expect(run(missing, [])).rejects.toThrow(missing)
+  const err = await run(missing, []).then(
+    () => undefined,
+    (e: unknown) => e as Error,
+  )
+  expect(err).toBeInstanceOf(Error)
+  // Actionable: names the command and says execution failed (not a silent non-zero).
+  expect(err!.message).toContain(`Failed to execute "${missing}"`)
+  expect(err!.cause).toBeDefined()
 })
 test("run honors opts.cwd", async () => {
   // A fresh temp dir is not a git repo; the test cwd (this repo) is.
