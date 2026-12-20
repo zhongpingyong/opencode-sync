@@ -136,9 +136,11 @@ Distribution sub-decision: **GitHub-first** (no npm account required); npm optio
   namespace (e.g. `ocsync_push`), and the plugin/RPC id is `opencode-sync`. No
   generic `/sync` name is used.
 - `/ocsync` — opens the sync dialog: list top-level conversations (title + updated +
-  project), multi-select (selecting one includes its child/subagent sessions),
-  choose **Push** or **Pull**, toggle file mode (per-session / whole-directory),
-  show progress and results.
+  project). **v1 uses the native single-select `dialog.select`** (it returns one
+  value, not an array): highlight a conversation, footer actions **Push** / **Pull**
+  sync that session PLUS its child/subagent tree; repeat for more conversations.
+  Toggle file mode (per-session / whole-directory); show progress/results via toast.
+  Multi-select (custom `dialog.show` JSX) is a deferred enhancement, not v1-blocking.
 - `/ocsync init` — first-run onboarding (see below).
 - Optional later: an `ocsync` tool the agent can call; auto-push on session end.
 
