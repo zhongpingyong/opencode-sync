@@ -1,0 +1,20 @@
+{
+  "info": {
+    "id": "ses_simplefixture0000000001",
+    "projectID": "proj_fixture",
+    "agent": "build",
+    "model": { "providerID": "test", "modelID": "test-model" },
+    "cost": 0,
+    "tokens": { "input": 10, "output": 20 },
+    "title": "Simple fixture session",
+    "time": { "created": 1700000000000, "updated": 1700000001000 }
+  },
+  "messages": [
+    { "id": "msg_user1", "type": "user", "text": "Say hello" },
+    {
+      "id": "msg_asst1",
+      "type": "assistant",
+      "content": [{ "type": "text", "text": "Hello!" }]
+    }
+  ]
+}
