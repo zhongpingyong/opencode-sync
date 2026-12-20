@@ -383,7 +383,8 @@ test("push: remote-newer guard — strictly newer remote entry is NOT overwritte
   expect(report.skipped).toEqual([{ id: ROOT, reason: "remote-newer" }])
   expect(existsSync(h.exportPathOf(PROJECT, ROOT))).toBe(false)
   expect((await readManifest(h.repoDir)).sessions[ROOT].updated).toBe(3000)
-  expect(h.ops("git.add", "git.commit", "git.push")).toEqual([])
+  // Nothing new staged/committed (a best-effort pending-commit push may run).
+  expect(h.ops("git.add", "git.commit")).toEqual([])
 })
 
 test("push: equal remote updated is allowed (only STRICTLY newer refuses); other machines' localId preserved", async () => {
@@ -482,7 +483,7 @@ test("push: file-collection failure leaves no orphan export staged; error captur
   expect(report.pushed).toEqual([])
   expect(report.errors[0].id).toBe(ROOT)
   expect(existsSync(h.exportPathOf(PROJECT, ROOT))).toBe(false)
-  expect(h.ops("git.add", "git.commit", "git.push")).toEqual([])
+  expect(h.ops("git.add", "git.commit")).toEqual([])
 })
 
 test("push: fileMode directory uses collectDirectory with config.ignores", async () => {
@@ -900,4 +901,155 @@ test("engine: backupDir inside repoDir is refused (backups must never be committ
   h.deps.backupDir = path.join(h.repoDir, "backups")
   await expect(push(h.deps, { sessionIds: [ROOT] })).rejects.toThrow(/outside repoDir/)
   await expect(pull(h.deps, {})).rejects.toThrow(/outside repoDir/)
+})
+
+// --- fix round: retry-safety + projectKey stability ---------------------------
+
+test("pull: manifest localId update is committed AND pushed (next git.pull never refuses on a dirty manifest)", async () => {
+  const h = await harness()
+  const entry = makeEntry({ sourceId: ROOT, updated: 2000 })
+  await h.seedRemote([entry])
+  await h.seedExport(entry, makeBundle(ROOT, 2000))
+
+  const report = await pull(h.deps, {})
+
+  expect(report.pulled).toEqual([ROOT])
+  expect(report.errors).toEqual([])
+  // Manifest written, then staged/committed/pushed as the delivery unit.
+  expect(h.ops("writeManifest", "git.add", "git.commit", "git.push")).toEqual([
+    "writeManifest",
+    "git.add",
+    "git.commit",
+    "git.push",
+  ])
+  expect(h.calls("git.add")[0].args[1]).toEqual(["manifest.json"])
+  expect(h.calls("git.commit").length).toBe(1)
+  expect(h.calls("git.push").length).toBe(1)
+  // The delivered (remote) manifest now carries this machine's localId.
+  expect(h.remoteManifest.sessions[ROOT].localId[MACHINE]).toBe(ROOT)
+})
+
+test("pull: manifest push failure is captured but NEVER aborts the pull; local commit keeps the tree clean", async () => {
+  const h = await harness()
+  const entry = makeEntry({ sourceId: ROOT, updated: 2000 })
+  await h.seedRemote([entry])
+  await h.seedExport(entry, makeBundle(ROOT, 2000))
+  h.deps.git.push = async () => {
+    throw new Error("network down")
+  }
+
+  const report = await pull(h.deps, {})
+
+  // Sessions are already imported: the pull still reports them.
+  expect(report.pulled).toEqual([ROOT])
+  expect(h.sessions.has(ROOT)).toBe(true)
+  expect(report.errors.length).toBe(1)
+  expect(report.errors[0].id).toBe("manifest-push")
+  // The manifest change WAS committed locally (working tree clean for the
+  // next git.pull); only the delivery failed.
+  expect(h.ops("writeManifest", "git.add", "git.commit")).toEqual(["writeManifest", "git.add", "git.commit"])
+  expect((await readManifest(h.repoDir)).sessions[ROOT].localId[MACHINE]).toBe(ROOT)
+})
+
+test("pull: no manifest change -> no commit, no push, no error", async () => {
+  const h = await harness()
+  h.sessions.set(ROOT, makeSession(ROOT, 200, { directory: h.localDir }))
+  const entry = makeEntry({ sourceId: ROOT, updated: 200, localId: { [MACHINE]: ROOT } })
+  await h.seedRemote([entry])
+  await h.seedExport(entry, makeBundle(ROOT, 200))
+
+  const report = await pull(h.deps, {})
+
+  expect(report.skipped).toEqual([{ id: ROOT, reason: "unchanged" }])
+  expect(report.errors).toEqual([])
+  expect(h.ops("writeManifest", "git.add", "git.commit", "git.push")).toEqual([])
+})
+
+test("push: exported===0 still delivers a pending commit from a prior failed push (retry-safe)", async () => {
+  const h = await harness({ pushFailures: 1 })
+  h.sessions.set(ROOT, makeSession(ROOT, 100, { directory: h.localDir }))
+  h.bundles.set(ROOT, makeBundle(ROOT, 100))
+  await h.seedRemote([])
+
+  // First push: commit succeeds, push fails -> pending local commit.
+  const first = await push(h.deps, { sessionIds: [ROOT] })
+  expect(first.errors[0].id).toBe("git-push")
+  expect(h.remoteManifest.sessions).toEqual({})
+
+  // Second push: the member is now running -> exported===0, but the pending
+  // commit must STILL be delivered.
+  h.running.add(ROOT)
+  const second = await push(h.deps, { sessionIds: [ROOT] })
+
+  expect(second.pushed).toEqual([])
+  expect(second.skipped).toEqual([{ id: ROOT, reason: "running" }])
+  expect(second.errors).toEqual([])
+  expect(h.calls("git.push").length).toBe(2)
+  expect(h.remoteManifest.sessions[ROOT].updated).toBe(100)
+})
+
+test("pull: import failure AFTER delete restores the backed-up tree (root + descendants), no silent loss", async () => {
+  const h = await harness()
+  const CH = "ses_chrestore"
+  h.sessions.set(ROOT, makeSession(ROOT, 100, { directory: h.localDir }))
+  h.sessions.set(CH, makeSession(CH, 200, { directory: h.localDir, parentID: ROOT }))
+  h.bundles.set(ROOT, makeBundle(ROOT, 100))
+  h.bundles.set(CH, makeBundle(CH, 200, { parentID: ROOT }))
+  const eRoot = makeEntry({ sourceId: ROOT, updated: 200, localId: { [MACHINE]: ROOT } })
+  const eCh = makeEntry({ sourceId: CH, rootId: ROOT, updated: 200, localId: { [MACHINE]: CH }, parentSourceId: ROOT })
+  await h.seedRemote([eRoot, eCh])
+  await h.seedExport(eRoot, makeBundle(ROOT, 200))
+  await h.seedExport(eCh, makeBundle(CH, 200, { parentID: ROOT }))
+  // The incoming ROOT import explodes AFTER the delete; everything else works.
+  const realImport = h.deps.importSession
+  h.deps.importSession = async (file, dir) => {
+    if (file === h.exportPathOf(PROJECT, ROOT)) throw new Error("import exploded")
+    return realImport(file, dir)
+  }
+
+  const report = await pull(h.deps, {})
+
+  // The failure is reported...
+  expect(report.errors.length).toBe(1)
+  expect(report.errors[0].id).toBe(ROOT)
+  expect(report.errors[0].error).toContain("import exploded")
+  // ...but the ROOT conversation is restored from its backup (original content).
+  expect(h.sessions.has(ROOT)).toBe(true)
+  expect(h.sessions.get(ROOT)!.updated).toBe(100)
+  const rootRestore = h.calls("importSession").find((c) => (c.args[0] as string).includes("mirror") && (c.args[0] as string).endsWith(`${ROOT}.json`))
+  expect(rootRestore).toBeDefined()
+  // The descendant is restored too (unchanged -> incoming version).
+  expect(h.sessions.has(CH)).toBe(true)
+  expect(h.sessions.get(CH)!.updated).toBe(200)
+  expect(report.pulled).toEqual([CH])
+  expect(h.calls("deleteSession").length).toBe(1)
+})
+
+test("push: re-push reuses the STORED projectKey when the local projectId differs (no key flip)", async () => {
+  const h = await harness()
+  // Machine B previously pulled this session; its local projectId is
+  // path-derived and differs from the original machine's projectKey.
+  h.sessions.set(ROOT, makeSession(ROOT, 200, { directory: h.localDir, projectId: "proj_localdiff" }))
+  h.bundles.set(ROOT, makeBundle(ROOT, 200))
+  const original = makeEntry({ sourceId: ROOT, updated: 100, projectKey: "proj_original", localId: { [MACHINE]: ROOT } })
+  const config: SyncConfig = {
+    version: 1,
+    machineId: MACHINE,
+    projects: { proj_original: { name: "proj_original", dirs: { [MACHINE]: h.localDir } } },
+    fileMode: "session",
+    sanitize: false,
+    ignores: [],
+  }
+  await h.seedRemote([original], config)
+
+  const report = await push(h.deps, { sessionIds: [ROOT] })
+
+  expect(report.pushed).toEqual([ROOT])
+  // Export lands under the ORIGINAL key; the flipped key is never used.
+  expect(existsSync(h.exportPathOf("proj_original", ROOT))).toBe(true)
+  expect(existsSync(h.exportPathOf("proj_localdiff", ROOT))).toBe(false)
+  const entry = (await readManifest(h.repoDir)).sessions[ROOT]
+  expect(entry.projectKey).toBe("proj_original")
+  expect(entry.updated).toBe(200)
+  expect(h.calls("collectFiles")[0].args[2]).toBe(h.filesDirOf("proj_original"))
 })

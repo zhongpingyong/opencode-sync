@@ -37,7 +37,14 @@ import type {
  *   touch one file the newer `updated` is applied last (last-listed wins).
  * - Push stages exports + files + manifest (+ config) and commits + pushes as
  *   ONE atomic unit. A failed push leaves the remote untouched; the pending
- *   local commit is delivered on retry (NothingToCommit still pushes).
+ *   local commit is delivered on retry (NothingToCommit still pushes, and an
+ *   exported===0 push still delivers pending commits).
+ * - Pull commits its manifest localId update locally and pushes it
+ *   best-effort (a failed delivery is reported, never aborts the pull), so
+ *   the working tree stays clean for the next git.pull in either direction.
+ * - A re-push reuses the STORED projectKey (the local projectId is
+ *   path-derived and may differ per machine; flipping it would break the
+ *   source machine's mapping).
  *
  * Layout: `<repoDir>/manifest.json`, `<repoDir>/sync.config.json`,
  * `<repoDir>/projects/<projectKey>/sessions/<sourceId>.json`,
@@ -145,8 +152,13 @@ export async function push(deps: SyncDeps, input: PushInput): Promise<SyncReport
       if (seen.has(member.id)) continue
       seen.add(member.id)
       try {
-        if (!isSingleSafeComponent(member.id) || !isSingleSafeComponent(member.projectId)) {
-          report.errors.push({ id: member.id, error: "unsafe session id/projectId for repo layout" })
+        const remote = manifest.sessions[member.id]
+        // Re-push MUST keep the stored projectKey: the local projectId is
+        // path-derived and may differ on this machine; re-deriving would flip
+        // the key and leave the source machine seeing unmapped-project.
+        const projectKey = remote?.projectKey ?? member.projectId
+        if (!isSingleSafeComponent(member.id) || !isSingleSafeComponent(projectKey)) {
+          report.errors.push({ id: member.id, error: "unsafe session id/projectKey for repo layout" })
           continue
         }
         if (await deps.isRunning(member.id)) {
@@ -158,12 +170,10 @@ export async function push(deps: SyncDeps, input: PushInput): Promise<SyncReport
           report.skipped.push({ id: member.id, reason: "missing-local" })
           continue
         }
-        const remote = manifest.sessions[member.id]
         if (remote !== undefined && remote.updated > live) {
           report.skipped.push({ id: member.id, reason: "remote-newer" })
           continue
         }
-        const projectKey = member.projectId
         const bundle = await deps.exportSession(member.id, config.sanitize)
         const filesDir = path.join(deps.repoDir, filesDirRel(projectKey))
         const files =
@@ -199,7 +209,16 @@ export async function push(deps: SyncDeps, input: PushInput): Promise<SyncReport
     }
   }
 
-  if (exported === 0) return report
+  if (exported === 0) {
+    // Nothing new to export — still deliver any pending local commit left by
+    // a prior failed push, so retry is never stranded (best-effort).
+    try {
+      await deps.git.push(deps.repoDir)
+    } catch (err) {
+      report.errors.push({ id: "git-push", error: errorMessage(err) })
+    }
+    return report
+  }
   let phase = "write-manifest"
   try {
     await deps.writeManifest(deps.repoDir, manifest)
@@ -329,7 +348,8 @@ export async function pull(deps: SyncDeps, input: PullInput): Promise<SyncReport
    * Replace a live local session: back up the WHOLE local tree (delete
    * cascades to children, synced or not), delete the root of that subtree,
    * re-import the incoming version, then restore every cleared descendant —
-   * incoming when it wins, the local backup otherwise.
+   * incoming when it wins, the local backup otherwise. If the incoming import
+   * fails after the delete, the root itself is restored from its backup.
    */
   const replaceEntry = async (
     entry: ManifestEntry,
@@ -359,8 +379,21 @@ export async function pull(deps: SyncDeps, input: PullInput): Promise<SyncReport
       report.pulled.push(entry.sourceId)
       addFileJob(entry, destDir)
     } catch (err) {
-      // Backup exists — nothing silently lost; descendants are still restored.
       report.errors.push({ id: entry.sourceId, error: errorMessage(err) })
+      // The incoming import failed AFTER the delete: restore the backed-up
+      // local copy so the conversation is never lost (descendants are
+      // restored below regardless).
+      const rootBackup = backups.get(localId)
+      if (rootBackup !== undefined) {
+        try {
+          const rootDir = localTree.find((s) => s.id === localId)?.directory ?? destDir
+          const { id } = await deps.importSession(rootBackup, rootDir)
+          recordImport(entry, id)
+        } catch (restoreErr) {
+          // The backup file still exists on disk — report loudly, never silent.
+          report.errors.push({ id: entry.sourceId, error: `backup restore failed: ${errorMessage(restoreErr)}` })
+        }
+      }
     }
     handled.add(entry.sourceId)
     for (const d of descendants) {
@@ -490,6 +523,26 @@ export async function pull(deps: SyncDeps, input: PullInput): Promise<SyncReport
   // Record this machine's localIds. `updated` already equals the repo export's
   // version (we imported it verbatim); overwriting it with a live timestamp
   // would misrepresent the shared export to other machines.
-  if (manifestDirty) await deps.writeManifest(deps.repoDir, manifest)
+  // The manifest update is committed locally AND pushed best-effort: BOTH
+  // push and pull start with git.pull, so an uncommitted manifest would make
+  // the next sync refuse once the remote manifest changes (deadlock). A
+  // failed delivery never aborts the pull — sessions are already imported —
+  // and the local commit keeps the working tree clean for the next git.pull.
+  if (manifestDirty) {
+    try {
+      await deps.writeManifest(deps.repoDir, manifest)
+      await deps.git.add(deps.repoDir, ["manifest.json"])
+      let committed = true
+      try {
+        await deps.git.commit(deps.repoDir, `opencode-sync: record pull localIds (${deps.machineId})`)
+      } catch (err) {
+        if (!(err instanceof NothingToCommitError)) throw err
+        committed = false // no manifest change to deliver; skip push gracefully
+      }
+      if (committed) await deps.git.push(deps.repoDir)
+    } catch (err) {
+      report.errors.push({ id: "manifest-push", error: errorMessage(err) })
+    }
+  }
   return report
 }
