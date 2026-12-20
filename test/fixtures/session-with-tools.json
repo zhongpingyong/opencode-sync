@@ -1,0 +1,95 @@
+{
+  "info": {
+    "id": "ses_toolfixture00000000001",
+    "projectID": "proj_fixture",
+    "agent": "build",
+    "model": { "providerID": "test", "modelID": "test-model" },
+    "cost": 0,
+    "tokens": { "input": 120, "output": 340 },
+    "title": "Session with tool writes",
+    "time": { "created": 1700000000000, "updated": 1700000005000 }
+  },
+  "messages": [
+    { "id": "msg_user1", "type": "user", "text": "Create src/a.ts and update src/b.ts" },
+    {
+      "id": "msg_asst1",
+      "type": "assistant",
+      "content": [
+        { "type": "step-start" },
+        { "type": "text", "text": "I'll write both files." },
+        {
+          "type": "tool",
+          "id": "tool_write_a",
+          "name": "write",
+          "executed": true,
+          "state": {
+            "status": "completed",
+            "input": { "path": "/home/tester/projects/demo/src/a.ts", "content": "export const a = 1\n" },
+            "content": "Wrote src/a.ts",
+            "metadata": {}
+          },
+          "time": { "start": 1700000001000, "end": 1700000001100 }
+        },
+        {
+          "type": "tool",
+          "id": "tool_edit_b",
+          "name": "edit",
+          "executed": true,
+          "state": {
+            "status": "completed",
+            "input": {
+              "path": "/home/tester/projects/demo/src/b.ts",
+              "oldString": "export const b = 1",
+              "newString": "export const b = 2"
+            },
+            "content": "Edited src/b.ts",
+            "metadata": {}
+          },
+          "time": { "start": 1700000002000, "end": 1700000002100 }
+        },
+        {
+          "type": "tool",
+          "id": "tool_shell",
+          "name": "shell",
+          "executed": true,
+          "state": {
+            "status": "completed",
+            "input": { "command": "bun test" },
+            "content": "ok",
+            "metadata": {}
+          },
+          "time": { "start": 1700000003000, "end": 1700000003100 }
+        },
+        {
+          "type": "tool",
+          "id": "tool_read",
+          "name": "read",
+          "executed": true,
+          "state": {
+            "status": "completed",
+            "input": { "path": "/home/tester/projects/demo/src/never-collected.ts" },
+            "content": "file contents",
+            "metadata": {}
+          },
+          "time": { "start": 1700000004000, "end": 1700000004100 }
+        },
+        {
+          "type": "tool",
+          "id": "tool_write_a_again",
+          "name": "write",
+          "executed": true,
+          "state": {
+            "status": "completed",
+            "input": { "path": "/home/tester/projects/demo/src/a.ts", "content": "export const a = 2\n" },
+            "content": "Wrote src/a.ts",
+            "metadata": {}
+          },
+          "time": { "start": 1700000005000, "end": 1700000005100 }
+        },
+        { "type": "step-finish" }
+      ]
+    },
+    { "id": "msg_user2", "type": "user", "text": "Thanks" },
+    { "id": "msg_asst2", "type": "assistant", "content": [{ "type": "text", "text": "Done!" }] }
+  ]
+}

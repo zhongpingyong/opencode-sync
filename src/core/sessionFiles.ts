@@ -1,0 +1,154 @@
+import { copyFile, mkdir, readdir, realpath, stat } from "node:fs/promises"
+import path from "node:path"
+import type { ExportBundle } from "./types"
+
+/**
+ * Session file extraction + collection.
+ *
+ * `extractWrittenPaths` reads the verified export shape: assistant messages
+ * carry `content` parts; a tool part is `{ type:"tool", name, state, ... }`
+ * and `write`/`edit` tools keep the file path in `state.input.path` (absolute
+ * on the source machine). All other tool names are ignored.
+ *
+ * Returned relative paths always use `/` separators so manifests stay stable
+ * across machines; filesystem operations use native paths internally.
+ */
+
+/** Only these tools produce files worth collecting. */
+const FILE_TOOLS = new Set(["write", "edit"])
+
+/**
+ * Unique `state.input.path` values from `write`/`edit` tool parts, in
+ * first-seen order, exactly as found (absolute). `filePath` is accepted as a
+ * fallback field. Non-tool parts, other tools and missing/non-string paths
+ * are ignored. Relativization happens in `collectFiles`.
+ */
+export function extractWrittenPaths(bundle: ExportBundle): string[] {
+  const seen = new Set<string>()
+  const paths: string[] = []
+  for (const message of bundle.messages ?? []) {
+    for (const part of message.content ?? []) {
+      if (part.type !== "tool" || !FILE_TOOLS.has(part.name ?? "")) continue
+      const input = part.state?.input
+      const raw = input?.path ?? input?.filePath
+      if (typeof raw !== "string" || raw.length === 0) continue
+      if (seen.has(raw)) continue
+      seen.add(raw)
+      paths.push(raw)
+    }
+  }
+  return paths
+}
+
+/**
+ * Lexical containment: `candidate` must be strictly inside `root` (both
+ * absolute and normalized). Rejects `..` escapes, the root itself, and
+ * foreign absolute paths (`path.relative` yields `..`-prefixed or, across
+ * Windows drives, an absolute result).
+ */
+function isInside(root: string, candidate: string): boolean {
+  const rel = path.relative(root, candidate)
+  return rel !== "" && rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel)
+}
+
+/**
+ * Copy the given files into `destDir`, preserving their layout relative to
+ * `projectDir`. Absolute paths are taken as-is, relative ones resolve against
+ * `projectDir`. A path is copied only when it stays inside `projectDir`
+ * (lexically AND after symlink resolution) and names an existing regular
+ * file; anything else is skipped, never thrown. Returns the posix-style
+ * relative paths actually copied, deduplicated, in first-copied order.
+ * Nothing is ever written outside `destDir`.
+ */
+export async function collectFiles(
+  paths: string[],
+  projectDir: string,
+  destDir: string,
+): Promise<string[]> {
+  const root = path.resolve(projectDir)
+  const dest = path.resolve(destDir)
+  // Compare realpaths so a symlinked projectDir (e.g. macOS /tmp) still matches.
+  let realRoot = root
+  try {
+    realRoot = await realpath(root)
+  } catch {
+    // projectDir absent: nothing inside it can exist, every path will skip.
+  }
+  const copied = new Set<string>()
+  for (const p of paths) {
+    if (typeof p !== "string" || p.length === 0) continue
+    try {
+      const resolved = path.resolve(root, p)
+      if (!isInside(root, resolved)) continue
+      const info = await stat(resolved)
+      if (!info.isFile()) continue
+      // Defense in depth: a symlink inside the project may point outside it.
+      const real = await realpath(resolved)
+      if (!isInside(realRoot, real)) continue
+      const relPath = path.relative(root, resolved)
+      const target = path.join(dest, relPath)
+      await mkdir(path.dirname(target), { recursive: true })
+      await copyFile(resolved, target)
+      copied.add(relPath.split(path.sep).join("/"))
+    } catch {
+      // One bad path (missing, unreadable, race) never aborts the collection.
+    }
+  }
+  return [...copied]
+}
+
+/** Normalize an ignore pattern to a bare posix-style name or project-relative path. */
+function normalizePattern(pattern: string): string {
+  return pattern.replaceAll("\\", "/").replace(/\/+$/, "")
+}
+
+/**
+ * Ignore semantics (gitignore-lite, case-sensitive): a pattern matches an
+ * entry's base name at any depth (`node_modules`), or its project-relative
+ * path exactly or as a directory prefix (`src/generated`). Ignored directories
+ * are pruned, so their contents are never visited.
+ */
+function isIgnored(relPosix: string, name: string, patterns: string[]): boolean {
+  return patterns.some(
+    (p) => name === p || relPosix === p || relPosix.startsWith(p + "/"),
+  )
+}
+
+/**
+ * Whole-directory fallback: copy every regular file under `projectDir` into
+ * `destDir`, preserving layout, skipping `ignores` (e.g. `node_modules`,
+ * `.git`) and symlinks (avoids cycles and foreign content). Returns the
+ * posix-style relative paths copied, in deterministic walk order. Throws only
+ * if `projectDir` itself cannot be read.
+ */
+export async function collectDirectory(
+  projectDir: string,
+  destDir: string,
+  ignores: string[],
+): Promise<string[]> {
+  const root = path.resolve(projectDir)
+  const dest = path.resolve(destDir)
+  const patterns = ignores.map(normalizePattern).filter((p) => p.length > 0)
+  const copied: string[] = []
+  async function walk(dir: string): Promise<void> {
+    const entries = await readdir(dir, { withFileTypes: true })
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name)
+      const rel = path.relative(root, full)
+      if (isIgnored(rel.split(path.sep).join("/"), entry.name, patterns)) continue
+      if (entry.isSymbolicLink()) continue
+      if (entry.isDirectory()) {
+        await walk(full)
+        continue
+      }
+      if (!entry.isFile()) continue
+      const target = path.join(dest, rel)
+      await mkdir(path.dirname(target), { recursive: true })
+      await copyFile(full, target)
+      copied.push(rel.split(path.sep).join("/"))
+    }
+  }
+  await walk(root)
+  return copied
+}
