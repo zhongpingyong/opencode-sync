@@ -22,6 +22,18 @@ export class GitError extends Error {
 }
 
 /**
+ * `git commit` found nothing to commit (working tree clean). A no-op, not a
+ * transport failure; callers (Task 8) can catch this type to skip without
+ * string matching. Mirrors SessionAlreadyExistsError in cli.ts.
+ */
+export class NothingToCommitError extends GitError {
+  constructor(failure: GitFailure) {
+    super("Nothing to commit: the working tree is clean (no staged changes).", failure)
+    this.name = "NothingToCommitError"
+  }
+}
+
+/**
  * Invoke git with an exact arg array (never a shell string), cwd set to the
  * repo directory. Throws GitError on non-zero exit; spawn failures reject
  * from `run` itself.
@@ -65,9 +77,26 @@ export async function gitAdd(dir: string, paths: string[], run?: RunFn): Promise
   await git(dir, ["add", "--", ...paths], run)
 }
 
-/** Commit staged changes with the given message (passed via -m, never a shell). */
+/**
+ * Commit staged changes with the given message (passed via -m, never a shell).
+ * A clean working tree rejects with NothingToCommitError; other failures stay
+ * GitError.
+ */
 export async function gitCommit(dir: string, msg: string, run?: RunFn): Promise<void> {
-  await git(dir, ["commit", "-m", msg], run)
+  try {
+    await git(dir, ["commit", "-m", msg], run)
+  } catch (err) {
+    // git reports the clean-tree case on stdout ("nothing to commit, working
+    // tree clean", exit 1); check both streams. The untracked-files variant
+    // ("nothing added to commit ...") does not match and stays a GitError.
+    if (
+      err instanceof GitError &&
+      /nothing to commit/i.test(`${err.failure.stderr}\n${err.failure.stdout}`)
+    ) {
+      throw new NothingToCommitError(err.failure)
+    }
+    throw err
+  }
 }
 
 /**
@@ -83,10 +112,13 @@ export async function gitPull(dir: string, run?: RunFn): Promise<void> {
   await git(dir, ["pull"], run)
 }
 
-/** Porcelain status text, trimmed; the empty string means a clean work tree. */
+/**
+ * Porcelain status text with only the trailing newline stripped — leading XY
+ * spaces are preserved (" M f" stays " M f"). Empty string means a clean tree.
+ */
 export async function gitStatus(dir: string, run?: RunFn): Promise<string> {
   const { stdout } = await git(dir, ["status", "--porcelain"], run)
-  return stdout.trim()
+  return stdout.replace(/\n$/, "")
 }
 
 /** Set the origin remote URL: `remote add` when absent, `remote set-url` when present. */

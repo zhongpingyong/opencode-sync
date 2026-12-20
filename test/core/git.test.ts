@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { run } from "../../src/core/exec"
 import {
   GitError,
+  NothingToCommitError,
   gitAdd,
   gitClone,
   gitCommit,
@@ -15,6 +16,35 @@ import {
   gitSetRemote,
   gitStatus,
 } from "../../src/core/git"
+import type { RunFn } from "../../src/core/types"
+
+type Call = { cmd: string; args: string[]; opts?: { cwd?: string } }
+type Result = { code: number; stdout: string; stderr: string }
+
+const ok = (stdout: string): Result => ({ code: 0, stdout, stderr: "" })
+
+/** Fake run: records every (cmd, args, opts) and replays canned results in order. */
+function fakeRun(...results: Result[]) {
+  const calls: Call[] = []
+  let i = 0
+  const run: RunFn = async (cmd, args, opts) => {
+    calls.push({ cmd, args, opts })
+    const result = results[Math.min(i, results.length - 1)]
+    i += 1
+    return result
+  }
+  return { run, calls }
+}
+
+/** Capture a rejection instead of throwing, for instanceof/message assertions. */
+async function rejection(promise: Promise<unknown>): Promise<Error> {
+  try {
+    await promise
+  } catch (err) {
+    return err as Error
+  }
+  throw new Error("expected the promise to reject, but it resolved")
+}
 
 /** Real temp dirs, all cleaned up after each test. No network anywhere. */
 const created: string[] = []
@@ -134,4 +164,41 @@ test("push in a repo with NO remote rejects with a readable GitError including s
   expect(err!.failure.stderr.length).toBeGreaterThan(0)
   // The raw stderr detail is part of the human-readable message.
   expect(err!.message).toContain(err!.failure.stderr.trim())
+})
+
+test("gitStatus preserves the leading XY space of a modified tracked file", async () => {
+  const dir = await tempDir("work")
+  await gitInit(dir)
+  await commitFile(dir, "hello.txt", "hello sync", "first commit")
+  await writeFile(join(dir, "hello.txt"), "changed", "utf8")
+  // Porcelain XY for an unstaged modification is " M" — the leading space
+  // must survive; only the trailing newline is stripped.
+  expect(await gitStatus(dir)).toBe(" M hello.txt")
+})
+
+test("gitCommit in a clean repo rejects with NothingToCommitError (still a GitError)", async () => {
+  const dir = await tempDir("work")
+  await gitInit(dir)
+  await commitFile(dir, "hello.txt", "hello sync", "first commit")
+  const err = await rejection(gitCommit(dir, "empty commit"))
+  expect(err).toBeInstanceOf(NothingToCommitError)
+  expect(err).toBeInstanceOf(GitError)
+  expect(err.message.toLowerCase()).toContain("nothing to commit")
+})
+
+test("gitAdd passes the exact arg array and cwd to the injected run", async () => {
+  const { run: fake, calls } = fakeRun(ok(""))
+  const dir = "/repos/project"
+  await gitAdd(dir, ["a.txt", "sub/b.txt"], fake)
+  expect(calls.length).toBe(1)
+  expect(calls[0].cmd).toBe("git")
+  expect(calls[0].args).toEqual(["add", "--", "a.txt", "sub/b.txt"])
+  expect(calls[0].opts).toEqual({ cwd: dir })
+})
+
+test("gitAdd with empty paths rejects loudly without invoking git", async () => {
+  const { run: fake, calls } = fakeRun(ok(""))
+  const err = await rejection(gitAdd("/repos/project", [], fake))
+  expect(err.message).toContain("no paths")
+  expect(calls.length).toBe(0)
 })
