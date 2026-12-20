@@ -7,7 +7,9 @@ const execFileAsync = promisify(execFile)
 /**
  * Run a command with an argument array (never a shell string).
  * Resolves with { code, stdout, stderr } on success AND on non-zero exit;
- * rejects only when the process could not be spawned (e.g. missing binary).
+ * rejects when no numeric exit code is available — spawn failure (e.g.
+ * missing binary) or a signal-killed child — preserving the original error
+ * as the cause.
  */
 export const run: RunFn = async (cmd, args, opts) => {
   try {
@@ -29,6 +31,6 @@ export const run: RunFn = async (cmd, args, opts) => {
     if (typeof e.code === "number") {
       return { code: e.code, stdout: e.stdout ?? "", stderr: e.stderr ?? "" }
     }
-    throw new Error(`Failed to execute "${cmd}": ${e.message ?? String(err)}`)
+    throw new Error(`Failed to execute "${cmd}": ${e.message ?? String(err)}`, { cause: err })
   }
 }
