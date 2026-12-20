@@ -7,13 +7,14 @@
  *
  * Verified against installed `@opencode/plugin@2.6.6`:
  * - `Plugin.define({ id, setup(ctx) })`, `ctx.rpc.register(definition, handlers)`.
- * - `ctx.session.list(filter)` â†?`{ data: SessionInfo[], cursor:{ next } }`
- *   (filter: `{ directory?, parentID?, cursor?, â€?}`); `ctx.session.get({sessionID})`
- *   â†?SessionInfo with `time.{created,updated,busy?,idle?}` and `location.directory`.
+ * - `ctx.session.list(filter)` returns `{ data: SessionInfo[], cursor:{ next } }`
+ *   (filter: `{ directory?, parentID?, cursor?, ... }`); `ctx.session.get({sessionID})`
+ *   returns SessionInfo with `time.{created,updated,busy?,idle?}` and `location.directory`.
  * - `ctx.storage.get/set` for local per-machine plugin state.
  *
  * Handlers never throw: failures are returned as readable `sync_error` RPC
- * errors so the server stays up. `setup` does not require git/CLI to succeed â€? * `status`/`listSessions` must work before `init` and on machines without git.
+ * errors so the server stays up. `setup` does not require git/CLI to succeed â€”
+ * `status`/`listSessions` must work before `init` and on machines without git.
  */
 import { Plugin } from "@opencode/plugin"
 import { existsSync } from "node:fs"
@@ -159,7 +160,7 @@ async function storedRepoDir(ctx: Ctx): Promise<string | undefined> {
 /**
  * Assemble `SyncDeps` from `ctx` + local state. Identity (repoDir/machineId/
  * backupDir) is per-machine local state; the shared repo config supplies the
- * rest. NOTE: projectKey is NOT re-derived here â€?the engine reuses a manifest
+ * rest. NOTE: projectKey is NOT re-derived here â€” the engine reuses a manifest
  * entry's stored projectKey on re-push (Task 8 fix).
  */
 async function buildDeps(ctx: Ctx): Promise<SyncDeps> {
@@ -211,7 +212,7 @@ export default Plugin.define({
         try {
           const repoDir = (await storedRepoDir(ctx)) ?? ""
           const machineId = (await storedMachineId(ctx)) ?? ""
-          const configured = repoDir !== "" && existsSync(repoDir)
+          const configured = repoDir !== "" && machineId !== "" && existsSync(repoDir)
           return { configured, repoDir, machineId }
         } catch (err) {
           const message = errorMessage(err)
@@ -227,7 +228,8 @@ export default Plugin.define({
               ? inp.repoDir
               : ((await storedRepoDir(ctx)) ?? defaultRepoDir())
           const repoDir = path.resolve(rawDir)
-          const repoUrl = typeof inp.repoUrl === "string" ? inp.repoUrl : undefined
+          const repoUrl =
+            typeof inp.repoUrl === "string" && inp.repoUrl.trim() !== "" ? inp.repoUrl : undefined
 
           await mkdir(path.dirname(repoDir), { recursive: true })
           const isGitRepo = existsSync(path.join(repoDir, ".git"))
@@ -290,8 +292,8 @@ export default Plugin.define({
       async push(input, context) {
         try {
           const inp = (input ?? {}) as { sessionIds?: unknown; fileMode?: unknown }
-          if (!Array.isArray(inp.sessionIds)) {
-            throw new Error("push requires sessionIds: string[]")
+          if (!Array.isArray(inp.sessionIds) || !inp.sessionIds.every((x) => typeof x === "string")) {
+            throw new Error("push requires sessionIds: string[] (every element a string)")
           }
           const fileMode: FileMode | undefined =
             inp.fileMode === "session" || inp.fileMode === "directory" ? inp.fileMode : undefined
@@ -306,6 +308,12 @@ export default Plugin.define({
       async pull(input, context) {
         try {
           const inp = (input ?? {}) as { sessionIds?: unknown }
+          if (
+            inp.sessionIds !== undefined &&
+            (!Array.isArray(inp.sessionIds) || !inp.sessionIds.every((x) => typeof x === "string"))
+          ) {
+            throw new Error("pull sessionIds must be string[] (every element a string)")
+          }
           const sessionIds = Array.isArray(inp.sessionIds) ? (inp.sessionIds as string[]) : undefined
           const deps = await buildDeps(ctx)
           return await enginePull(deps, { sessionIds })
@@ -318,8 +326,13 @@ export default Plugin.define({
       async mapProject(input, context) {
         try {
           const inp = (input ?? {}) as { projectKey?: unknown; directory?: unknown }
-          if (typeof inp.projectKey !== "string" || typeof inp.directory !== "string") {
-            throw new Error("mapProject requires projectKey and directory strings")
+          if (
+            typeof inp.projectKey !== "string" ||
+            typeof inp.directory !== "string" ||
+            inp.projectKey === "" ||
+            inp.directory === ""
+          ) {
+            throw new Error("mapProject requires non-empty projectKey and directory strings")
           }
           const repoDir = await storedRepoDir(ctx)
           const machineId = await storedMachineId(ctx)

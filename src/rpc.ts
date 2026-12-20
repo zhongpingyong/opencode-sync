@@ -159,8 +159,8 @@ export const SyncRpc = Rpc.define({
       input: {
         type: "object",
         properties: {
-          projectKey: { type: "string" },
-          directory: { type: "string" },
+          projectKey: { type: "string", minLength: 1 },
+          directory: { type: "string", minLength: 1 },
         },
         required: ["projectKey", "directory"],
         additionalProperties: false,

@@ -70,6 +70,12 @@ describe("SyncRpc contract", () => {
     expect(input.required).toEqual(expect.arrayContaining(["projectKey", "directory"]))
   })
 
+  test("mapProject projectKey/directory reject empty strings (minLength 1)", () => {
+    const input = (SyncRpc.methods as Record<string, any>).mapProject.input
+    expect(input.properties.projectKey.minLength).toBe(1)
+    expect(input.properties.directory.minLength).toBe(1)
+  })
+
   test("listSessions output is { sessions: SessionInfo[] } with required row fields", () => {
     const output = (SyncRpc.methods as Record<string, any>).listSessions.output
     expect(output.required).toContain("sessions")

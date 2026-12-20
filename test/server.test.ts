@@ -278,3 +278,77 @@ describe("registered handlers", () => {
     expect(out.message).toMatch(/not configured/i)
   })
 })
+
+describe("review polish: defensive validation", () => {
+  test("push rejects non-string sessionIds elements with a readable sync_error", async () => {
+    const { ctx, handlers } = fakeCtx({ rows: [] })
+    await plugin.setup(ctx)
+    const out = await handlers().push({ sessionIds: ["ok", 42] }, callCtx)
+    expect(out.type).toBe("sync_error")
+    expect(out.message).toMatch(/string/)
+  })
+
+  test("pull rejects non-string sessionIds elements with a readable sync_error", async () => {
+    const { ctx, handlers } = fakeCtx({ rows: [] })
+    await plugin.setup(ctx)
+    const out = await handlers().pull({ sessionIds: [7] }, callCtx)
+    expect(out.type).toBe("sync_error")
+    expect(out.message).toMatch(/string/)
+  })
+
+  test("pull rejects a non-array sessionIds value", async () => {
+    const { ctx, handlers } = fakeCtx({ rows: [] })
+    await plugin.setup(ctx)
+    const out = await handlers().pull({ sessionIds: "nope" }, callCtx)
+    expect(out.type).toBe("sync_error")
+    expect(out.message).toMatch(/sessionIds/)
+  })
+
+  test("status: repoDir present but machineId missing -> NOT configured", async () => {
+    const dir = await tempDir()
+    const { ctx, handlers, store } = fakeCtx({ rows: [] })
+    await plugin.setup(ctx)
+    store.set("repoDir", dir)
+    const out = await handlers().status({}, callCtx)
+    expect(out.configured).toBe(false)
+    expect(out.repoDir).toBe(dir)
+  })
+
+  test("init treats a whitespace-only repoUrl as absent (local init, no remote)", async () => {
+    const repoDir = await tempDir()
+    const { ctx, handlers } = fakeCtx({ rows: [] })
+    await plugin.setup(ctx)
+    const out = await handlers().init({ repoDir, repoUrl: "   " }, callCtx)
+    expect(out.ok).toBe(true)
+    expect(out.message).toMatch(/Local central repo/)
+  })
+
+  test("init treats an empty repoUrl as absent (local init)", async () => {
+    const repoDir = await tempDir()
+    const { ctx, handlers } = fakeCtx({ rows: [] })
+    await plugin.setup(ctx)
+    const out = await handlers().init({ repoDir, repoUrl: "" }, callCtx)
+    expect(out.ok).toBe(true)
+    expect(out.message).toMatch(/Local central repo/)
+  })
+
+  test("mapProject rejects an empty projectKey even after init", async () => {
+    const repoDir = await tempDir()
+    const { ctx, handlers } = fakeCtx({ rows: [] })
+    await plugin.setup(ctx)
+    await handlers().init({ repoDir }, callCtx)
+    const out = await handlers().mapProject({ projectKey: "", directory: "/d" }, callCtx)
+    expect(out.type).toBe("sync_error")
+    expect(out.message).toMatch(/empty/i)
+  })
+
+  test("mapProject rejects an empty directory even after init", async () => {
+    const repoDir = await tempDir()
+    const { ctx, handlers } = fakeCtx({ rows: [] })
+    await plugin.setup(ctx)
+    await handlers().init({ repoDir }, callCtx)
+    const out = await handlers().mapProject({ projectKey: "p", directory: "" }, callCtx)
+    expect(out.type).toBe("sync_error")
+    expect(out.message).toMatch(/empty/i)
+  })
+})
