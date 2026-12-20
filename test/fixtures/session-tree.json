@@ -1,0 +1,48 @@
+{
+  "root": {
+    "info": {
+      "id": "ses_treeroot000000000000001",
+      "projectID": "proj_tree",
+      "title": "Tree root session",
+      "time": { "created": 1700000000000, "updated": 1700000002000 }
+    },
+    "messages": [
+      { "id": "msg_tree_u1", "type": "user", "text": "Build the feature" },
+      {
+        "id": "msg_tree_a1",
+        "type": "assistant",
+        "content": [
+          { "type": "text", "text": "Working on it." },
+          {
+            "type": "tool",
+            "name": "write",
+            "state": { "input": { "path": "src/root-file.ts", "content": "export const root = 1\n" } }
+          }
+        ]
+      }
+    ]
+  },
+  "child": {
+    "info": {
+      "id": "ses_treechild00000000000001",
+      "parentID": "ses_treeroot000000000000001",
+      "projectID": "proj_tree",
+      "title": "Tree child session",
+      "time": { "created": 1700000001000, "updated": 1700000003000 }
+    },
+    "messages": [
+      { "id": "msg_treechild_u1", "type": "user", "text": "Subagent task" },
+      {
+        "id": "msg_treechild_a1",
+        "type": "assistant",
+        "content": [
+          {
+            "type": "tool",
+            "name": "edit",
+            "state": { "input": { "path": "src/child-file.ts", "oldString": "a", "newString": "b" } }
+          }
+        ]
+      }
+    ]
+  }
+}
