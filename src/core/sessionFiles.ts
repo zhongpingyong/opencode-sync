@@ -52,13 +52,32 @@ function isInside(root: string, candidate: string): boolean {
 }
 
 /**
+ * Normalizer-escape guard for a relative path's components. A component that is
+ * exactly `.`/`..`, or ends with `.` or a space, is legal on POSIX (and creatable
+ * via `\\?\` on Windows) and libuv writes it literally — but downstream
+ * normalizers (git-for-Windows, shells, restore writers) strip the trailing
+ * dot/space or collapse `.. `, turning e.g. `.. /inner.txt` into an escape
+ * outside the mapped dir. Reject such paths on every platform. Split on both
+ * separators so the check is independent of the host's `path.sep`.
+ */
+export function isSafeRelPath(relPath: string): boolean {
+  if (relPath.length === 0) return false
+  for (const comp of relPath.split(/[\\/]/)) {
+    if (comp === "" || comp === "." || comp === "..") return false
+    if (comp.endsWith(".") || comp.endsWith(" ")) return false
+  }
+  return true
+}
+
+/**
  * Copy the given files into `destDir`, preserving their layout relative to
  * `projectDir`. Absolute paths are taken as-is, relative ones resolve against
  * `projectDir`. A path is copied only when it stays inside `projectDir`
- * (lexically AND after symlink resolution) and names an existing regular
- * file; anything else is skipped, never thrown. Returns the posix-style
- * relative paths actually copied, deduplicated, in first-copied order.
- * Nothing is ever written outside `destDir`.
+ * (lexically AND after symlink resolution), has no normalizer-escape component
+ * (see `isSafeRelPath`), and names an existing regular file; anything else is
+ * skipped, never thrown. Returns the posix-style relative paths actually
+ * copied, deduplicated, in first-copied order. Nothing is ever written outside
+ * `destDir`.
  */
 export async function collectFiles(
   paths: string[],
@@ -86,6 +105,7 @@ export async function collectFiles(
       const real = await realpath(resolved)
       if (!isInside(realRoot, real)) continue
       const relPath = path.relative(root, resolved)
+      if (!isSafeRelPath(relPath)) continue
       const target = path.join(dest, relPath)
       await mkdir(path.dirname(target), { recursive: true })
       await copyFile(resolved, target)
@@ -117,9 +137,11 @@ function isIgnored(relPosix: string, name: string, patterns: string[]): boolean 
 /**
  * Whole-directory fallback: copy every regular file under `projectDir` into
  * `destDir`, preserving layout, skipping `ignores` (e.g. `node_modules`,
- * `.git`) and symlinks (avoids cycles and foreign content). Returns the
- * posix-style relative paths copied, in deterministic walk order. Throws only
- * if `projectDir` itself cannot be read.
+ * `.git`), symlinks (avoids cycles and foreign content) and normalizer-escape
+ * names (see `isSafeRelPath`). One unreadable/failing entry is skipped, never
+ * aborting the walk (same tolerance as `collectFiles`). Returns the posix-style
+ * relative paths copied, in deterministic walk order. Throws only if
+ * `projectDir` itself cannot be read.
  */
 export async function collectDirectory(
   projectDir: string,
@@ -134,19 +156,24 @@ export async function collectDirectory(
     const entries = await readdir(dir, { withFileTypes: true })
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
     for (const entry of entries) {
-      const full = path.join(dir, entry.name)
-      const rel = path.relative(root, full)
-      if (isIgnored(rel.split(path.sep).join("/"), entry.name, patterns)) continue
-      if (entry.isSymbolicLink()) continue
-      if (entry.isDirectory()) {
-        await walk(full)
-        continue
+      try {
+        const full = path.join(dir, entry.name)
+        const rel = path.relative(root, full)
+        if (!isSafeRelPath(rel)) continue
+        if (isIgnored(rel.split(path.sep).join("/"), entry.name, patterns)) continue
+        if (entry.isSymbolicLink()) continue
+        if (entry.isDirectory()) {
+          await walk(full)
+          continue
+        }
+        if (!entry.isFile()) continue
+        const target = path.join(dest, rel)
+        await mkdir(path.dirname(target), { recursive: true })
+        await copyFile(full, target)
+        copied.push(rel.split(path.sep).join("/"))
+      } catch {
+        // One unreadable/failing entry never aborts the walk (matches collectFiles).
       }
-      if (!entry.isFile()) continue
-      const target = path.join(dest, rel)
-      await mkdir(path.dirname(target), { recursive: true })
-      await copyFile(full, target)
-      copied.push(rel.split(path.sep).join("/"))
     }
   }
   await walk(root)

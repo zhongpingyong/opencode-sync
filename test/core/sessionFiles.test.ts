@@ -1,9 +1,9 @@
 import { test, expect, afterEach } from "bun:test"
-import { mkdtemp, mkdir, rm, writeFile, readFile, symlink, readdir } from "node:fs/promises"
+import { mkdtemp, mkdir, rm, writeFile, readFile, symlink, readdir, chmod } from "node:fs/promises"
 import { readFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { extractWrittenPaths, collectFiles, collectDirectory } from "../../src/core/sessionFiles"
+import { extractWrittenPaths, collectFiles, collectDirectory, isSafeRelPath } from "../../src/core/sessionFiles"
 import type { ExportBundle } from "../../src/core/types"
 
 /** Placeholder absolute project dir used inside the fixture (rebased per test). */
@@ -341,5 +341,103 @@ test.skipIf(process.platform === "win32")(
 
     expect(copied).toEqual(["real.txt"])
     expect(await listFiles(dest)).toEqual(["real.txt"])
+  },
+)
+
+// --- Regression: normalizer-escape component names (Review Focus 3 hardening) ---
+// A literal ".. " directory (legal on POSIX, creatable via \\?\ on Windows) passes
+// the lexical containment check, but downstream normalizers (git-for-Windows,
+// shells, Task 6's restore writer) collapse ".. " -> ".." and escape the mapped
+// dir. Components ending in "." or " " are Windows-forbidden the same way. Such
+// paths must be skipped: never returned as copied, never written.
+
+test("collectFiles: skips normalizer-escape components (.. , foo., bar )", async () => {
+  const project = await tempDir("proj")
+  const dest = await tempDir("dest")
+  const evil = await putFile(path.join(project, ".. ", "inner.txt"), "EVIL")
+  const dot = await putFile(path.join(project, "foo.", "x.txt"), "DOT")
+  const space = await putFile(path.join(project, "bar ", "y.txt"), "SPACE")
+  const ok = await putFile(path.join(project, "src", "ok.ts"), "OK")
+
+  const copied = await collectFiles([evil, dot, space, ok], project, dest)
+
+  expect(copied).toEqual(["src/ok.ts"])
+  expect(await listFiles(dest)).toEqual(["src/ok.ts"])
+})
+
+test("collectDirectory: skips normalizer-escape entries, keeps normal nested files", async () => {
+  const project = await tempDir("proj")
+  const dest = await tempDir("dest")
+  await putFile(path.join(project, ".. ", "inner.txt"), "EVIL")
+  await putFile(path.join(project, "foo.", "x.txt"), "DOT")
+  await putFile(path.join(project, "bar ", "y.txt"), "SPACE")
+  await putFile(path.join(project, "src", "nested", "ok.ts"), "OK")
+
+  const copied = await collectDirectory(project, dest, [])
+
+  expect(copied).toEqual(["src/nested/ok.ts"])
+  expect(await listFiles(dest)).toEqual(["src/nested/ok.ts"])
+})
+
+test("isSafeRelPath: rejects escape components, accepts normal nested paths", () => {
+  // Exactly "." / ".." components.
+  expect(isSafeRelPath("a/./b")).toBe(false)
+  expect(isSafeRelPath("a/../b")).toBe(false)
+  expect(isSafeRelPath(".")).toBe(false)
+  expect(isSafeRelPath("..")).toBe(false)
+  // Trailing dot / space (Windows-forbidden, normalizer-escape).
+  expect(isSafeRelPath(".. /inner.txt")).toBe(false)
+  expect(isSafeRelPath("foo./x.txt")).toBe(false)
+  expect(isSafeRelPath("bar /y.txt")).toBe(false)
+  expect(isSafeRelPath("file.")).toBe(false)
+  expect(isSafeRelPath("dir /f")).toBe(false)
+  expect(isSafeRelPath("...")).toBe(false)
+  // Backslash-separated variants are caught too (host-independent).
+  expect(isSafeRelPath(".. \\inner.txt")).toBe(false)
+  expect(isSafeRelPath("foo.\\x.txt")).toBe(false)
+  // Empty / malformed.
+  expect(isSafeRelPath("")).toBe(false)
+  expect(isSafeRelPath("a//b")).toBe(false)
+  // Normal nested paths, including interior dots/spaces, are fine.
+  expect(isSafeRelPath("src/ok.ts")).toBe(true)
+  expect(isSafeRelPath("src/nested/deep.txt")).toBe(true)
+  expect(isSafeRelPath("a.b/c")).toBe(true)
+  expect(isSafeRelPath("a/b c/d")).toBe(true)
+  expect(isSafeRelPath("my.dir/some file.txt")).toBe(true)
+  expect(isSafeRelPath("top.md")).toBe(true)
+})
+
+// Item 3: one failing entry must not abort the whole walk (matches collectFiles).
+// Cross-platform trigger: pre-create dest/sub as a FILE so copying sub/b.txt hits
+// mkdir-on-file (EEXIST) for that one entry while its siblings still copy.
+test("collectDirectory: one failing entry does not abort the walk", async () => {
+  const project = await tempDir("proj")
+  const dest = await tempDir("dest")
+  await putFile(path.join(project, "a.txt"), "A")
+  await putFile(path.join(project, "sub", "b.txt"), "B")
+  await writeFile(path.join(dest, "sub"), "blocker")
+
+  const copied = await collectDirectory(project, dest, [])
+
+  expect(copied).toEqual(["a.txt"])
+  expect(await readFile(path.join(dest, "a.txt"), "utf8")).toBe("A")
+})
+
+// Literal unreadable source (POSIX; root bypasses mode bits, so skip there too).
+test.skipIf(process.platform === "win32" || (typeof process.getuid === "function" && process.getuid() === 0))(
+  "collectDirectory: skips an unreadable source file and continues",
+  async () => {
+    const project = await tempDir("proj")
+    const dest = await tempDir("dest")
+    await putFile(path.join(project, "good.txt"), "G")
+    const bad = await putFile(path.join(project, "bad.txt"), "B")
+    await chmod(bad, 0o000)
+    try {
+      const copied = await collectDirectory(project, dest, [])
+      expect(copied).toEqual(["good.txt"])
+      expect(await readFile(path.join(dest, "good.txt"), "utf8")).toBe("G")
+    } finally {
+      await chmod(bad, 0o644) // restore so cleanup can remove it
+    }
   },
 )
