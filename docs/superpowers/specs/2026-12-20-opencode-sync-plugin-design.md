@@ -65,13 +65,23 @@ These were confirmed empirically and shape the design; do not re-litigate them.
    Export JSON = `{ info, messages }`; `info.id` is the session id; `messages`
    include assistant `content` parts of `type:"tool"` with `name` and
    `state.input` (so `write`/`edit` file paths are extractable).
-3. **Import is content-addressed and cannot update.** Re-importing identical
-   content reports "Session already exists". Changed content imports as a NEW
-   session with a new (content-derived) id. There is no merge/update. Verified
-   that **delete-then-reimport** recreates the session cleanly. Therefore updates
-   must be implemented as: back up local copy -> delete local copy -> import new.
-4. Because import mints a new local id, the local session id will differ from the
-   source id. A **manifest** must map source session -> local copy per machine.
+3. **Import dedups on ids and preserves the bundle id; it cannot update in place.**
+   Verified on v2.6.6 (10-variant probe, Task 3): import is REFUSED when the
+   bundle's session id OR any of its message ids already exist locally — a
+   duplicate exits **0** with stdout empty and stderr `Session already exists`
+   (NOT a non-zero exit; the wrapper must detect the message on either stream).
+   Message ids are content-derived, so editing text/title without regenerating ids
+   does not evade dedup. On success the CLI **preserves the bundle's `info.id`**
+   (returned id == `info.id`); it does NOT mint a new content-derived id. There is
+   no merge/update. Therefore updates must be: back up local copy -> delete local
+   copy (delete also removes its child sessions and message ids) -> reimport the
+   new bundle. Delete-then-reimport recreates the session cleanly with the same id.
+4. Because import preserves `info.id`, the imported local session id normally
+   EQUALS the source id (no remap in the common cross-machine case). A **manifest**
+   still records, per machine, the local copy id (normally == source id), the
+   last-synced `updated`, project key, parent link, and synced files — used to
+   detect new vs updated sessions and to know which local copy to back up + delete
+   before reimport. Kept defensively even though normally identity.
 5. `session import --directory` sets the target directory; home/work paths differ,
    so a per-machine directory mapping is required.
 6. OpenCode filesystem **snapshots require the project to be a git repo** and are
@@ -83,7 +93,7 @@ These were confirmed empirically and shape the design; do not re-litigate them.
    - Server part `ctx`: session `list/get/context/remove`, `command.transform`,
      `tool.transform`, `storage` (per-user get/set/scan), session/tool hooks and
      events. The plugin runs in the server process and can spawn `git` and the
-     `opencode` CLI (to be confirmed by a spike before full build).
+     `opencode` CLI — **CONFIRMED by the Task 2 spike** (headless load exec'd both).
    - TUI part `context`: `keymap.layer` (slash/palette/keybind commands),
      `ui.dialog.select` (selection dialog with actions), `ui.toast`,
      `ui.panel`/`ui.slot`, `client`, `data.on` events, `data.session`.

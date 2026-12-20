@@ -15,7 +15,7 @@
 - Target OpenCode V2 plugin API, verified against opencode v2.6.6; declare a minimum OpenCode version in README/package.
 - TypeScript + Bun; tests run with `bun test`. Cross-platform (Windows/macOS/Linux); no Windows-only path/shell assumptions; use `node:path` and `execFile` (never string-concatenated shell).
 - Namespacing (collision avoidance): slash command `/ocsync`; command ids `opencode-sync.*`; any agent tool under namespace `ocsync`; plugin id and RPC id `opencode-sync`. Never register a generic `/sync`.
-- Session export/import are CLI-only (`opencode session export|import|delete|list`). Import is content-addressed and CANNOT update; updates are implemented as backup -> delete -> reimport.
+- Session export/import are CLI-only (`opencode session export|import|delete|list`). Import CANNOT update in place: it dedups on session id OR message ids (duplicate exits **0** with stderr `Session already exists` — detect the message, not the exit code) and on success PRESERVES the bundle's `info.id` (local id normally == source id). Updates are implemented as backup -> delete (removes children + message ids) -> reimport. `session list` is project-scoped (cwd); `session delete` removes child sessions too.
 - Sync unit = a selected top-level session PLUS its child/subagent sessions (whole tree).
 - Files: default collect the session's `write`/`edit` tool paths; provide a whole-directory fallback. Restore is additive, backs up before overwrite, and does NOT propagate deletions in v1.
 - Conflict: last-write-wins by session `updated`, compared against the LIVE local session's current `updated` (not just the manifest). Push refuses to overwrite a strictly newer remote version.
