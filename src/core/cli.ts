@@ -37,6 +37,21 @@ export class SessionAlreadyExistsError extends CliError {
 }
 
 /**
+ * `session import` exited 0 but its stdout carried no parseable session id.
+ * The import may have succeeded; the raw output is preserved so callers can
+ * recover. Distinct type so Task 8 can tell it apart from a failed command.
+ */
+export class ImportParseError extends Error {
+  constructor(readonly stdout: string) {
+    super(
+      `opencode session import reported success but no session id was found in its output ` +
+        `(expected "Imported session: ses_..."). Output: ${snippet(stdout)}`,
+    )
+    this.name = "ImportParseError"
+  }
+}
+
+/**
  * Success line of `session import`, VERIFIED against opencode-cli v2.6.6 with
  * a real scratch import: `Imported session: ses_...`. The id is the bundle's
  * own info.id, preserved by the CLI (not a freshly derived id).
@@ -44,13 +59,13 @@ export class SessionAlreadyExistsError extends CliError {
 const IMPORT_ID = /Imported session:\s*(ses_[0-9A-Za-z]+)/
 
 /**
- * VERIFIED duplicate behavior (v2.6.6): re-importing a bundle whose session id
- * or message ids already exist locally exits 0 with empty stdout and prints
- * `Session already exists` to stderr. Detect it on either stream at any exit
- * code so a duplicate never passes for success.
+ * VERIFIED duplicate signal (v2.6.6): `session import` of a bundle whose
+ * session id or message ids already exist locally exits 0 with empty stdout
+ * and prints `Session already exists` to STDERR. Import-only: list/export
+ * stdout carries user-controlled titles/text and must never be scanned.
  */
-function isAlreadyExists(stdout: string, stderr: string): boolean {
-  return /session already exists/i.test(stderr) || /session already exists/i.test(stdout)
+function isAlreadyExists(stderr: string): boolean {
+  return /session already exists/i.test(stderr)
 }
 
 function failureMessage(failure: CliFailure): string {
@@ -66,22 +81,23 @@ function snippet(text: string): string {
 /**
  * Invoke the CLI with an exact arg array (never a shell string). Throws
  * CliError on non-zero exit; spawn failures reject from `run` itself.
+ * Returns both streams: import needs stderr for its duplicate signal.
  * The real binary is resolved lazily and only when actually executing, so
  * injected fakes never require a CLI install on the host running the tests.
  */
-async function cli(args: string[], run?: RunFn, cwd?: string): Promise<string> {
+async function cli(
+  args: string[],
+  run?: RunFn,
+  cwd?: string,
+): Promise<{ stdout: string; stderr: string }> {
   const cmd = run ? "opencode" : opencodeCliPath()
   const exec = run ?? realRun
   const result = await exec(cmd, args, cwd === undefined ? undefined : { cwd })
-  const failure: CliFailure = { args, ...result }
-  // Duplicates exit 0 with the message on stderr (verified) — check before code.
-  if (isAlreadyExists(result.stdout, result.stderr)) {
-    throw new SessionAlreadyExistsError(failure)
-  }
   if (result.code !== 0) {
+    const failure: CliFailure = { args, ...result }
     throw new CliError(failureMessage(failure), failure)
   }
-  return result.stdout
+  return { stdout: result.stdout, stderr: result.stderr }
 }
 
 function parseJson(stdout: string, args: string[]): unknown {
@@ -102,7 +118,7 @@ function parseJson(stdout: string, args: string[]): unknown {
  */
 export async function listSessions(directory: string, run?: RunFn): Promise<SessionInfo[]> {
   const args = ["session", "list", "--format", "json"]
-  const stdout = await cli(args, run, directory)
+  const { stdout } = await cli(args, run, directory)
   const rows = parseJson(stdout, args)
   if (!Array.isArray(rows)) {
     throw new Error(`opencode session list output must be a JSON array, got: ${snippet(stdout)}`)
@@ -135,7 +151,7 @@ export async function exportSession(
 ): Promise<ExportBundle> {
   const args = ["session", "export", id]
   if (sanitize) args.push("--sanitize")
-  const stdout = await cli(args, run)
+  const { stdout } = await cli(args, run)
   const bundle = parseJson(stdout, args)
   if (typeof bundle !== "object" || bundle === null) {
     throw new Error(`opencode session export ${id}: expected a JSON object, got: ${snippet(stdout)}`)
@@ -166,15 +182,27 @@ export async function importSession(
   run?: RunFn,
 ): Promise<{ id: string }> {
   const args = ["session", "import", file, "--directory", directory]
-  const stdout = await cli(args, run)
+  let stdout: string
+  let stderr: string
+  try {
+    ;({ stdout, stderr } = await cli(args, run))
+  } catch (err) {
+    // Defensive: a non-zero exit carrying the duplicate signal on stderr.
+    if (err instanceof CliError && isAlreadyExists(err.failure.stderr)) {
+      throw new SessionAlreadyExistsError(err.failure)
+    }
+    throw err
+  }
+  // Verified duplicate: exit 0, empty stdout, signal on stderr. Check before
+  // parsing so a duplicate can never pass for success.
+  if (isAlreadyExists(stderr)) {
+    throw new SessionAlreadyExistsError({ args, code: 0, stdout, stderr })
+  }
   const match = IMPORT_ID.exec(stdout)
   if (!match) {
     // The import may have succeeded but we cannot identify the session: fail
     // loudly with the raw output rather than silently losing the conversation.
-    throw new Error(
-      `opencode session import reported success but no session id was found in its output ` +
-        `(expected "Imported session: ses_..."). Output: ${snippet(stdout)}`,
-    )
+    throw new ImportParseError(stdout)
   }
   return { id: match[1] }
 }
@@ -185,5 +213,15 @@ export async function importSession(
  * wrapper only invokes the CLI.
  */
 export async function deleteSession(id: string, run?: RunFn): Promise<void> {
-  await cli(["session", "delete", id], run)
+  const args = ["session", "delete", id]
+  const { stdout, stderr } = await cli(args, run)
+  // Verified success line: `Session <id> deleted`. Exit 0 suffices — never
+  // fail on its absence — but when present it must name THIS session.
+  const deleted = /Session\s+(\S+)\s+deleted/.exec(stdout)
+  if (deleted && deleted[1] !== id) {
+    throw new CliError(
+      `opencode session delete ${id}: CLI reported a different session deleted (${deleted[1]})`,
+      { args, code: 0, stdout, stderr },
+    )
+  }
 }

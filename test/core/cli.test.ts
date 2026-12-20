@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs"
 import path from "node:path"
 import {
   CliError,
+  ImportParseError,
   SessionAlreadyExistsError,
   deleteSession,
   exportSession,
@@ -145,6 +146,27 @@ test("exportSession rejects readably when the bundle shape is wrong", async () =
   expect(err.message).toContain("messages")
 })
 
+// Regression: the duplicate signal is import-only STDERR. User-controlled text
+// in list/export stdout (titles, message text) must never be mistaken for it.
+test("listSessions succeeds when a session title contains 'Session already exists'", async () => {
+  const rows = [{ ...listRows[0], title: "Session already exists" }]
+  const { run } = fakeRun(ok(JSON.stringify(rows)))
+  const sessions = await listSessions(DIR, run)
+  expect(sessions.length).toBe(1)
+  expect(sessions[0].title).toBe("Session already exists")
+})
+
+test("exportSession succeeds when title/message text contains 'Session already exists'", async () => {
+  const bundle = {
+    info: { id: fixture.info.id, title: "Session already exists" },
+    messages: [{ id: "msg_1", type: "user", text: "Session already exists" }],
+  }
+  const { run } = fakeRun(ok(JSON.stringify(bundle)))
+  const result = await exportSession(fixture.info.id, run)
+  expect(result.info.title).toBe("Session already exists")
+  expect(result.messages.length).toBe(1)
+})
+
 test("importSession runs `session import <file> --directory <dir>` and returns the new id", async () => {
   const file = "/tmp/bundle.json"
   const { run, calls } = fakeRun(ok("Imported session: ses_new123abc\n"))
@@ -182,9 +204,12 @@ test("importSession rejects with a readable CliError on other failures", async (
 test("importSession rejects readably when success output contains no session id", async () => {
   const { run } = fakeRun(ok("Done.\n"))
   const err = await rejection(importSession("/tmp/bundle.json", DIR, run))
-  // Never silently lose a conversation: an unparseable success must be loud.
+  // Never silently lose a conversation: an unparseable success must be loud,
+  // and typed so Task 8 can distinguish it from a failed command.
+  expect(err).toBeInstanceOf(ImportParseError)
   expect(err.message).toMatch(/id/i)
   expect(err.message).toContain("Done.")
+  expect((err as ImportParseError).stdout).toBe("Done.\n")
 })
 
 test("deleteSession runs `session delete <id>`", async () => {
@@ -200,4 +225,21 @@ test("deleteSession rejects with a readable CliError on non-zero exit", async ()
   const err = await rejection(deleteSession("ses_missing", run))
   expect(err).toBeInstanceOf(CliError)
   expect(err.message).toContain("Session not found: ses_missing")
+})
+
+test("deleteSession accepts the verified 'Session <id> deleted' success line", async () => {
+  const { run } = fakeRun(ok("Session ses_aaa111 deleted\r\n"))
+  expect(await deleteSession("ses_aaa111", run)).toBeUndefined()
+})
+
+test("deleteSession rejects when the success line names a different session", async () => {
+  const { run } = fakeRun(ok("Session ses_other999 deleted\r\n"))
+  const err = await rejection(deleteSession("ses_aaa111", run))
+  expect(err).toBeInstanceOf(CliError)
+  expect(err.message).toContain("ses_other999")
+})
+
+test("deleteSession ignores unrelated stdout text (no duplicate misclassification)", async () => {
+  const { run } = fakeRun(ok("Session already exists\n"))
+  expect(await deleteSession("ses_aaa111", run)).toBeUndefined()
 })
