@@ -51,6 +51,7 @@ import type {
   SessionRow,
   StatusOutput,
   SyncReport,
+  Translate,
 } from "./logic"
 
 type ViewName = "sync" | "init"
@@ -101,8 +102,16 @@ export default plugin.defineWindow((ctx) => {
   const Toast = ctx.GetService("Toast")
   const Composer = ctx.GetService("Composer")
   const Sessions = ctx.GetService("Sessions")
+  const I18n = ctx.GetService("I18n")
+
+  /** All GUI wording comes from gui/locales/<id>.json via the host I18n. */
+  const t: Translate = (key, args) => I18n.T(key, args)
 
   const changed = ctx.CreateSignal()
+  // Language switch while the dialog is open: redraw with the new catalog.
+  I18n.Changed.Connect(() => {
+    if (Dialog.IsOpen("sync")) changed.Fire()
+  })
   // Fixed setup order keeps hot-reload editor identity stable: the two form
   // fields first, then one local-directory field per unmapped-project slot.
   const repoUrlEditor = ctx.CreateEditor("")
@@ -144,7 +153,7 @@ export default plugin.defineWindow((ctx) => {
       if (typeof message === "string" && message !== "") return message
     }
     const text = String(err)
-    return text !== "" ? text : "Unknown error"
+    return text !== "" ? text : t("error.unknown")
   }
 
   /**
@@ -175,7 +184,7 @@ export default plugin.defineWindow((ctx) => {
     try {
       const options = directory !== "" ? { directory } : undefined
       const res = await Server.RpcAsync<T, unknown>(RPC_ID, method, input, options)
-      return decodeRpcResponse<T>(res)
+      return decodeRpcResponse<T>(res, t)
     } catch (err) {
       return { ok: false, error: errorText(err) }
     }
@@ -229,6 +238,7 @@ export default plugin.defineWindow((ctx) => {
     const outcome = describeSyncReport(
       kind,
       report,
+      t,
       kind === "Pull" ? { selectedOnly } : undefined,
     )
     state.outcome = outcome
@@ -240,7 +250,7 @@ export default plugin.defineWindow((ctx) => {
   // ---------------------------------------------------------------------------
 
   function applySessions(sessions: readonly SessionInfo[]): void {
-    state.sessions = buildSessionRows(sessions)
+    state.sessions = buildSessionRows(sessions, t)
     if (state.selected.size === 0) return
     const present = new Set(state.sessions.map((row) => row.id))
     const next = new Set<string>()
@@ -271,7 +281,7 @@ export default plugin.defineWindow((ctx) => {
     if (state.busy || state.loading) return
     state.fileMode = nextFileMode(state.fileMode)
     changed.Fire()
-    Toast.Info("opencode-sync file mode", fileModeDescription(state.fileMode))
+    Toast.Info(t("toast.fileMode"), fileModeDescription(state.fileMode, t))
   }
 
   /** Reset transient dialog state when the host closes the dialog. */
@@ -316,7 +326,7 @@ export default plugin.defineWindow((ctx) => {
       state.loading = false
       state.error = statusRes.error
       changed.Fire()
-      Toast.Error("opencode-sync status failed", statusRes.error)
+      Toast.Error(t("toast.statusFailed"), statusRes.error)
       return
     }
 
@@ -331,13 +341,12 @@ export default plugin.defineWindow((ctx) => {
       state.unmapped = []
       state.unmappedOverflow = []
       state.unmappedRetryIds = undefined
-      state.initHint =
-        "Central repo not initialized on this machine yet — fill in the form below to set it up."
+      state.initHint = t("init.hintNotInitialized")
       if (statusRes.value.repoDir !== "" && editorText(repoDirEditor).trim() === "") {
         repoDirEditor.SetText(statusRes.value.repoDir)
       }
       changed.Fire()
-      Toast.Info("opencode-sync", "Central repo not initialized — finish setup in the dialog.")
+      Toast.Info("opencode-sync", t("toast.notInitialized"))
       return
     }
 
@@ -347,7 +356,7 @@ export default plugin.defineWindow((ctx) => {
     if (!sessionsRes.ok) {
       state.error = sessionsRes.error
       changed.Fire()
-      Toast.Error("opencode-sync listSessions failed", sessionsRes.error)
+      Toast.Error(t("toast.listSessionsFailed"), sessionsRes.error)
       return
     }
     applySessions(sessionsRes.value.sessions)
@@ -361,7 +370,7 @@ export default plugin.defineWindow((ctx) => {
     const res = await callRpc<ListSessionsOutput>("listSessions", {}, currentDirectory())
     if (!res.ok) {
       if (state.outcome !== null) {
-        state.outcome.lines.push(`Conversations list could not refresh: ${res.error}`)
+        state.outcome.lines.push(t("list.refreshFailed", { error: res.error }))
       }
       changed.Fire()
       return
@@ -383,10 +392,10 @@ export default plugin.defineWindow((ctx) => {
     if (!res.ok) {
       state.error = res.error
       if (state.outcome !== null) {
-        state.outcome.lines.push(`Conversations list could not load: ${res.error}`)
+        state.outcome.lines.push(t("list.loadFailed", { error: res.error }))
       }
       changed.Fire()
-      Toast.Error("opencode-sync listSessions failed", res.error)
+      Toast.Error(t("toast.listSessionsFailed"), res.error)
       return
     }
     applySessions(res.value.sessions)
@@ -411,7 +420,7 @@ export default plugin.defineWindow((ctx) => {
       if (state.fileMode !== undefined) input.fileMode = state.fileMode
       const res = await callRpc<SyncReport>("push", input, currentDirectory())
       if (!res.ok) {
-        showError("Push failed", res.error)
+        showError(t("push.failed"), res.error)
         return
       }
       applySyncReport("Push", res.value, false)
@@ -439,7 +448,7 @@ export default plugin.defineWindow((ctx) => {
     const groups = groupUnmapped(skips)
     if (groups.keyless.length > 0) {
       // No projectKey in the manifest: the inline dialog cannot map it.
-      const line = keylessUnmappedLine(groups.keyless)
+      const line = keylessUnmappedLine(groups.keyless, t)
       if (state.outcome !== null) state.outcome.lines.push(line)
       Toast.Info("opencode-sync", line)
     }
@@ -525,7 +534,7 @@ export default plugin.defineWindow((ctx) => {
     state.unmappedRetryIds = undefined
     changed.Fire()
     try {
-      const ok = await runPull(ids, kind === "pullAll" ? "Pull all failed" : "Pull failed")
+      const ok = await runPull(ids, kind === "pullAll" ? t("pullAll.failed") : t("pull.failed"))
       if (ok) await refreshSessionsQuietly()
     } finally {
       state.busy = false
@@ -543,12 +552,12 @@ export default plugin.defineWindow((ctx) => {
     let hasEmpty = false
     for (const draft of drafts) {
       draft.error =
-        editorText(mapEditors[draft.slot]).trim() === "" ? "Enter a local directory." : ""
+        editorText(mapEditors[draft.slot]).trim() === "" ? t("map.enterDirectory") : ""
       if (draft.error !== "") hasEmpty = true
     }
     if (hasEmpty) {
       changed.Fire()
-      Toast.Error("Map & retry Pull", "Enter a local directory for every unmapped project.")
+      Toast.Error(t("map.retryTitle"), t("map.enterAllDirectories"))
       return
     }
 
@@ -568,12 +577,12 @@ export default plugin.defineWindow((ctx) => {
         if (res.ok && res.value.ok === true) {
           mappedAny = true
           draft.error = ""
-          Toast.Success(`Mapped project ${draft.projectKey}`, directory)
+          Toast.Success(t("map.mappedProject", { key: draft.projectKey }), directory)
         } else {
-          const message = res.ok ? "The server did not confirm the mapping." : res.error
+          const message = res.ok ? t("map.notConfirmed") : res.error
           failedErrors.set(draft.projectKey, message)
           draft.error = message
-          Toast.Error(`Mapping project ${draft.projectKey} failed`, message)
+          Toast.Error(t("map.mappingFailed", { key: draft.projectKey }), message)
         }
       }
       // Keep failed drafts (with their errors) visible; mapped ones drop out.
@@ -581,7 +590,7 @@ export default plugin.defineWindow((ctx) => {
       changed.Fire()
       if (!mappedAny) return
 
-      await runPull(state.unmappedRetryIds, "Pull retry failed", failedErrors)
+      await runPull(state.unmappedRetryIds, t("pullRetry.failed"), failedErrors)
       await refreshSessionsQuietly()
     } finally {
       state.busy = false
@@ -593,7 +602,7 @@ export default plugin.defineWindow((ctx) => {
   async function submitInit(): Promise<void> {
     if (state.busy) return
     if (!Server.IsLive()) {
-      showError("Init failed", "The OpenCode server is offline. Reconnect and try again.")
+      showError(t("init.failed"), t("offline.retry"))
       changed.Fire()
       return
     }
@@ -610,7 +619,7 @@ export default plugin.defineWindow((ctx) => {
     try {
       const res = await callRpc<InitOutput>("init", input, currentDirectory())
       if (!res.ok) {
-        showError("Init failed", res.error)
+        showError(t("init.failed"), res.error)
         return
       }
       const out = res.value
@@ -624,14 +633,14 @@ export default plugin.defineWindow((ctx) => {
       if (!out.ok) {
         const outcome: ReportOutcome = {
           tone: "warning",
-          title: "Init did not complete",
-          lines: lines.length > 0 ? lines : ["The server reported that init did not complete."],
+          title: t("init.notComplete"),
+          lines: lines.length > 0 ? lines : [t("init.notCompleteServer")],
           toastTone: "warning",
-          toastTitle: "Init did not complete",
+          toastTitle: t("init.notComplete"),
           toastMessage:
             typeof out.message === "string" && out.message.trim() !== ""
               ? out.message
-              : "Initialization did not complete.",
+              : t("init.notCompleteToast"),
         }
         state.outcome = outcome
         showToast(outcome)
@@ -652,14 +661,14 @@ export default plugin.defineWindow((ctx) => {
       state.unmappedRetryIds = undefined
       const outcome: ReportOutcome = {
         tone: "success",
-        title: "Initialization complete",
-        lines: lines.length > 0 ? lines : [`Central repo ready at ${out.repoDir}.`],
+        title: t("init.complete"),
+        lines: lines.length > 0 ? lines : [t("init.ready", { repoDir: out.repoDir })],
         toastTone: "success",
-        toastTitle: "opencode-sync initialized",
+        toastTitle: t("toast.initialized"),
         toastMessage:
           typeof out.message === "string" && out.message.trim() !== ""
             ? out.message
-            : `Central repo ready at ${out.repoDir}.`,
+            : t("init.ready", { repoDir: out.repoDir }),
       }
       state.outcome = outcome
       Toast.Success(outcome.toastTitle, outcome.toastMessage)
@@ -739,10 +748,10 @@ export default plugin.defineWindow((ctx) => {
   // ---------------------------------------------------------------------------
 
   function toneBadge(tone: ResultTone): { label: string; variant: BadgeVariant } {
-    if (tone === "success") return { label: "success", variant: "success" }
-    if (tone === "warning") return { label: "warning", variant: "warning" }
-    if (tone === "error") return { label: "error", variant: "danger" }
-    return { label: "info", variant: "neutral" }
+    if (tone === "success") return { label: t("tone.success"), variant: "success" }
+    if (tone === "warning") return { label: t("tone.warning"), variant: "warning" }
+    if (tone === "error") return { label: t("tone.error"), variant: "danger" }
+    return { label: t("tone.info"), variant: "neutral" }
   }
 
   function toneBorder(tone: ResultTone): "border-weak" | "status-success" | "status-warning" | "status-danger" {
@@ -791,13 +800,13 @@ export default plugin.defineWindow((ctx) => {
   }
 
   function offlineOutcome(): ReportOutcome {
-    const message = "The OpenCode server is offline. Reconnect to load or sync conversations."
+    const message = t("offline.message")
     return {
       tone: "warning",
-      title: "Server offline",
+      title: t("offline.title"),
       lines: [message],
       toastTone: "warning",
-      toastTitle: "Server offline",
+      toastTitle: t("offline.title"),
       toastMessage: message,
     }
   }
@@ -812,10 +821,10 @@ export default plugin.defineWindow((ctx) => {
       [
         ui.badge({
           key: "ocsync-status-badge",
-          text: status.configured ? "configured" : "not configured",
+          text: status.configured ? t("status.configured") : t("status.notConfigured"),
           variant: status.configured ? "success" : "warning",
         }),
-        ui.text(hasDir ? status.repoDir : "(no local repo directory)", {
+        ui.text(hasDir ? status.repoDir : t("status.noRepoDir"), {
           key: "ocsync-status-dir",
           size: 12,
           color: "text-weak",
@@ -824,7 +833,7 @@ export default plugin.defineWindow((ctx) => {
           grow: 1,
           help: hasDir ? status.repoDir : undefined,
         }),
-        ui.text(hasMachine ? `machine ${status.machineId}` : "machine unknown", {
+        ui.text(hasMachine ? t("status.machine", { id: status.machineId }) : t("status.machineUnknown"), {
           key: "ocsync-status-machine",
           size: 11.5,
           color: "text-weaker",
@@ -840,7 +849,7 @@ export default plugin.defineWindow((ctx) => {
       const count = draft.ids.length
       return ui.col({ key: `ocsync-map-${draft.projectKey}`, w: "full", gap: 4 }, [
         ui.text(
-          `Project ${draft.projectKey} · ${count} conversation${count === 1 ? "" : "s"} skipped`,
+          t("map.projectTitle", { key: draft.projectKey, count }),
           {
             key: `ocsync-map-title-${draft.projectKey}`,
             size: 12,
@@ -852,7 +861,7 @@ export default plugin.defineWindow((ctx) => {
         ui.field({
           key: `ocsync-map-field-${draft.projectKey}`,
           editor: mapEditors[draft.slot],
-          placeholder: "Local directory for this project",
+          placeholder: t("map.placeholder"),
           mono: true,
           invalid: draft.error !== "",
           disabled: state.busy,
@@ -865,7 +874,7 @@ export default plugin.defineWindow((ctx) => {
               color: "status-danger",
               wrap: true,
             })
-          : ui.text("Local folder on this machine for this project.", {
+          : ui.text(t("map.hint"), {
               key: `ocsync-map-hint-${draft.projectKey}`,
               size: 11.5,
               color: "text-weak",
@@ -879,9 +888,11 @@ export default plugin.defineWindow((ctx) => {
         ? []
         : [
             ui.text(
-              `More unmapped projects than this dialog can map at once: ${overflow
-                .map((project) => `${project.projectKey} (${project.count})`)
-                .join(", ")}. Add these to sync.config.json (projects) manually, then Pull again.`,
+              t("map.overflow", {
+                projects: overflow
+                  .map((project) => `${project.projectKey} (${project.count})`)
+                  .join(", "),
+              }),
               {
                 key: "ocsync-unmapped-overflow",
                 size: 11.5,
@@ -903,8 +914,8 @@ export default plugin.defineWindow((ctx) => {
       },
       [
         ui.row({ key: "ocsync-unmapped-head", w: "full", gap: 8, align: "start" }, [
-          ui.badge({ key: "ocsync-unmapped-badge", text: "mapping needed", variant: "warning" }),
-          ui.text(unmappedPromptLine(projects), {
+          ui.badge({ key: "ocsync-unmapped-badge", text: t("map.badge"), variant: "warning" }),
+          ui.text(unmappedPromptLine(projects, t), {
             key: "ocsync-unmapped-title",
             size: 12,
             weight: "medium",
@@ -920,7 +931,7 @@ export default plugin.defineWindow((ctx) => {
           [
             ui.button({
               key: "ocsync-map-retry",
-              text: "Map & retry Pull",
+              text: t("map.retryTitle"),
               icon: "check",
               variant: "primary",
               disabled: state.busy || state.loading || !live,
@@ -942,10 +953,10 @@ export default plugin.defineWindow((ctx) => {
     if (state.error !== "") {
       const outcome: ReportOutcome = {
         tone: "error",
-        title: "Load failed",
+        title: t("load.failed"),
         lines: [state.error],
         toastTone: "error",
-        toastTitle: "Load failed",
+        toastTitle: t("load.failed"),
         toastMessage: state.error,
       }
       children.push(renderOutcome("ocsync-error", outcome))
@@ -957,7 +968,7 @@ export default plugin.defineWindow((ctx) => {
       children.push(
         ui.row({ key: "ocsync-loading", w: "full", gap: 8, align: "center", py: 12 }, [
           ui.loader({ key: "ocsync-loading-spinner", size: 14 }),
-          ui.text("Loading conversations…", {
+          ui.text(t("list.loading"), {
             key: "ocsync-loading-text",
             size: 12,
             color: "text-weak",
@@ -995,7 +1006,7 @@ export default plugin.defineWindow((ctx) => {
       },
       [
         ui.row({ key: "ocsync-list-heading", gap: 8, align: "center", grow: 1 }, [
-          ui.text("Conversations", {
+          ui.text(t("list.title"), {
             key: "ocsync-list-title",
             size: 12,
             weight: "semibold",
@@ -1009,7 +1020,7 @@ export default plugin.defineWindow((ctx) => {
           state.selected.size > 0
             ? ui.badge({
                 key: "ocsync-list-selected-count",
-                text: `${state.selected.size} selected`,
+                text: t("list.selectedCount", { count: state.selected.size }),
                 variant: "accent",
               })
             : null,
@@ -1017,7 +1028,7 @@ export default plugin.defineWindow((ctx) => {
         ui.row({ key: "ocsync-list-actions", gap: 4, align: "center" }, [
           ui.button({
             key: "ocsync-select-all",
-            text: "Select all",
+            text: t("list.selectAll"),
             variant: "ghost",
             size: "small",
             disabled: state.busy || state.loading || state.sessions.length === 0,
@@ -1027,7 +1038,7 @@ export default plugin.defineWindow((ctx) => {
           }),
           ui.button({
             key: "ocsync-clear-selection",
-            text: "Clear",
+            text: t("list.clear"),
             variant: "ghost",
             size: "small",
             disabled: state.busy || state.loading || state.selected.size === 0,
@@ -1056,7 +1067,7 @@ export default plugin.defineWindow((ctx) => {
             radius: 8,
           },
           [
-            ui.text("No conversations found", {
+            ui.text(t("list.emptyTitle"), {
               key: "ocsync-empty-title",
               size: 13,
               weight: "medium",
@@ -1064,8 +1075,8 @@ export default plugin.defineWindow((ctx) => {
             }),
             ui.text(
               where !== ""
-                ? `Listed from ${where}. Use Pull all to import incoming conversations from the central repo.`
-                : "Use Pull all to import incoming conversations from the central repo.",
+                ? t("list.emptyDescFrom", { where })
+                : t("list.emptyDesc"),
               {
                 key: "ocsync-empty-desc",
                 size: 11.5,
@@ -1132,23 +1143,23 @@ export default plugin.defineWindow((ctx) => {
         ui.row({ key: "ocsync-sync-footer-left", gap: 8, align: "center", wrap: true }, [
           ui.button({
             key: "ocsync-file-mode",
-            text: `Files: ${fileModeLabel(state.fileMode)}`,
+            text: t("footer.files", { mode: fileModeLabel(state.fileMode, t) }),
             icon: "folder",
             variant: "neutral",
             disabled: blocked,
-            help: fileModeDescription(state.fileMode),
+            help: fileModeDescription(state.fileMode, t),
             onPress: view.Handler(() => {
               toggleFileMode()
             }),
           }),
           ui.button({
             key: "ocsync-refresh",
-            text: "Refresh",
+            text: t("footer.refresh"),
             icon: "refresh",
             variant: "ghost",
             disabled: state.busy || state.loading || !live,
             loading: state.loading && state.busyKind === null,
-            help: "Reload repo status and the conversation list.",
+            help: t("footer.refreshHelp"),
             onPress: view.Handler(() => {
               spawn(loadAll)
             }),
@@ -1157,36 +1168,36 @@ export default plugin.defineWindow((ctx) => {
         ui.row({ key: "ocsync-sync-footer-right", gap: 8, align: "center", wrap: true }, [
           ui.button({
             key: "ocsync-pull-all",
-            text: "Pull all",
+            text: t("footer.pullAll"),
             icon: "download",
             variant: "neutral",
             disabled: blocked,
             loading: state.busyKind === "pullAll",
-            help: "Fetch everything incoming from the central repo (imports new conversations and file updates).",
+            help: t("footer.pullAllHelp"),
             onPress: view.Handler(() => {
               spawn(() => doPull(undefined, "pullAll"))
             }),
           }),
           ui.button({
             key: "ocsync-pull-selected",
-            text: "Pull selected",
+            text: t("footer.pullSelected"),
             icon: "download",
             variant: "neutral",
             disabled: blocked || selectedCount === 0,
             loading: state.busyKind === "pull",
-            help: "Pull incoming updates for the selected conversations.",
+            help: t("footer.pullSelectedHelp"),
             onPress: view.Handler(() => {
               spawn(() => doPull(Array.from(state.selected), "pull"))
             }),
           }),
           ui.button({
             key: "ocsync-push-selected",
-            text: "Push selected",
+            text: t("footer.pushSelected"),
             icon: "cloud-upload",
             variant: "primary",
             disabled: blocked || selectedCount === 0,
             loading: state.busyKind === "push",
-            help: "Push the selected conversations (with their child sessions) and generated files.",
+            help: t("footer.pushSelectedHelp"),
             onPress: view.Handler(() => {
               spawn(doPush)
             }),
@@ -1202,7 +1213,7 @@ export default plugin.defineWindow((ctx) => {
     if (state.initHint !== "") {
       const hint: ReportOutcome = {
         tone: "info",
-        title: "Setup needed",
+        title: t("init.setupNeeded"),
         lines: [state.initHint],
         toastTone: "info",
         toastTitle: "opencode-sync",
@@ -1213,15 +1224,15 @@ export default plugin.defineWindow((ctx) => {
     if (state.status !== null && state.status.configured) {
       const configured: ReportOutcome = {
         tone: "info",
-        title: "Already initialized on this machine",
+        title: t("init.alreadyTitle"),
         lines: [
-          `Local repo: ${state.status.repoDir}`,
-          `Machine id: ${state.status.machineId}`,
-          "Running init again is safe and resumable; it updates these settings without discarding synced data.",
+          t("init.localRepo", { repoDir: state.status.repoDir }),
+          t("init.machineId", { id: state.status.machineId }),
+          t("init.resumable"),
         ],
         toastTone: "info",
         toastTitle: "opencode-sync",
-        toastMessage: "Already initialized on this machine.",
+        toastMessage: t("init.alreadyToast"),
       }
       children.push(renderOutcome("ocsync-init-configured", configured))
     }
@@ -1229,7 +1240,7 @@ export default plugin.defineWindow((ctx) => {
 
     children.push(
       ui.text(
-        "Initialize the central sync repo on this machine. Use a PRIVATE repo (for example a private GitHub repository): synced conversations and generated files can contain sensitive content.",
+        t("init.intro"),
         {
           key: "ocsync-init-intro",
           size: 12,
@@ -1238,7 +1249,7 @@ export default plugin.defineWindow((ctx) => {
         },
       ),
       ui.col({ key: "ocsync-init-url", w: "full", gap: 4 }, [
-        ui.text("Central repo URL", {
+        ui.text(t("init.urlLabel"), {
           key: "ocsync-init-url-label",
           size: 12,
           weight: "medium",
@@ -1253,7 +1264,7 @@ export default plugin.defineWindow((ctx) => {
           w: "full",
         }),
         ui.text(
-          "Remote URL of a PRIVATE git repo. Leave empty for a local-only repo, or to keep the current remote when re-running init.",
+          t("init.urlHelp"),
           {
             key: "ocsync-init-url-help",
             size: 11.5,
@@ -1263,7 +1274,7 @@ export default plugin.defineWindow((ctx) => {
         ),
       ]),
       ui.col({ key: "ocsync-init-dir", w: "full", gap: 4 }, [
-        ui.text("Local repo directory (optional)", {
+        ui.text(t("init.dirLabel"), {
           key: "ocsync-init-dir-label",
           size: 12,
           weight: "medium",
@@ -1272,13 +1283,13 @@ export default plugin.defineWindow((ctx) => {
         ui.field({
           key: "ocsync-init-dir-field",
           editor: repoDirEditor,
-          placeholder: "~/.opencode-sync (default)",
+          placeholder: t("init.dirPlaceholder"),
           mono: true,
           disabled: state.busy,
           w: "full",
         }),
         ui.text(
-          "Where the central repo lives on this machine. Relative paths resolve from the current project folder. Leave empty for the default (~/.opencode-sync).",
+          t("init.dirHelp"),
           {
             key: "ocsync-init-dir-help",
             size: 11.5,
@@ -1289,9 +1300,8 @@ export default plugin.defineWindow((ctx) => {
       ]),
       ui.checkbox({
         key: "ocsync-init-sanitize",
-        text: "Sanitize exported conversations",
-        description:
-          "Redact sensitive content when exporting (recommended if the repo is shared; once enabled it stays on).",
+        text: t("init.sanitizeLabel"),
+        description: t("init.sanitizeDesc"),
         checked: state.sanitize,
         surface: "base",
         disabled: state.busy,
@@ -1301,7 +1311,7 @@ export default plugin.defineWindow((ctx) => {
         }),
       }),
       ui.text(
-        "Note: sync exports conversations and generated files into the central repo. Never use a public repo.",
+        t("init.note"),
         {
           key: "ocsync-init-note",
           size: 11.5,
@@ -1341,7 +1351,7 @@ export default plugin.defineWindow((ctx) => {
         shrink: false,
       },
       [
-        ui.text("Uses git and the opencode CLI; nothing is uploaded until you Push.", {
+        ui.text(t("init.footnote"), {
           key: "ocsync-init-footnote",
           size: 11,
           color: "text-weaker",
@@ -1351,7 +1361,7 @@ export default plugin.defineWindow((ctx) => {
         ui.row({ key: "ocsync-init-footer-actions", gap: 8, align: "center" }, [
           ui.button({
             key: "ocsync-init-cancel",
-            text: "Cancel",
+            text: t("init.cancel"),
             variant: "neutral",
             disabled: state.busy,
             onPress: view.Handler(() => {
@@ -1360,7 +1370,7 @@ export default plugin.defineWindow((ctx) => {
           }),
           ui.button({
             key: "ocsync-init-submit",
-            text: "Initialize",
+            text: t("init.submit"),
             icon: "check",
             variant: "primary",
             disabled: state.busy || !live,
@@ -1381,8 +1391,8 @@ export default plugin.defineWindow((ctx) => {
       key: "ocsync-header",
       title: "opencode-sync",
       description: isInit
-        ? "Set up your private central repo on this machine."
-        : "Sync conversations and their generated files through your private central repo.",
+        ? t("dialog.descInit")
+        : t("dialog.descSync"),
       wrapTitle: false,
     })
     const body = isInit ? renderInitBody(view, live) : renderSyncBody(view, live)
@@ -1403,6 +1413,7 @@ export default plugin.defineWindow((ctx) => {
       const version = [
         changed.Version(),
         Server.IsLive() ? 1 : 0,
+        I18n.Locale().id,
         repoUrlEditor.Version(),
         repoDirEditor.Version(),
         draftVersions,
@@ -1416,10 +1427,9 @@ export default plugin.defineWindow((ctx) => {
 
   ctx.AddCommand({
     id: "sync",
-    title: "opencode-sync: Sync conversations",
-    description:
-      "Open the opencode-sync dialog to push/pull selected conversations and generated files through your central repo. Use '/ocsync init' to initialize.",
-    keywords: "sync push pull repo backup conversations files",
+    title: t("command.syncTitle"),
+    description: t("command.syncDesc"),
+    keywords: t("command.syncKeywords"),
     group: "opencode-sync",
     slash: { name: "ocsync", arguments: true },
     run: (input?: string) => {
@@ -1433,9 +1443,9 @@ export default plugin.defineWindow((ctx) => {
 
   ctx.AddCommand({
     id: "init",
-    title: "opencode-sync: Initialize central repo",
-    description: "Create or clone the central sync repo and record this machine's identity.",
-    keywords: "init setup central repo",
+    title: t("command.initTitle"),
+    description: t("command.initDesc"),
+    keywords: t("command.initKeywords"),
     group: "opencode-sync",
     run: () => {
       openInit()
