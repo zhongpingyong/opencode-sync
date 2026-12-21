@@ -29,21 +29,23 @@ import {
   buildInitInput,
   buildSessionRows,
   decodeRpcResponse,
-  describeSyncReport,
   fileModeDescription,
   fileModeLabel,
   groupUnmapped,
   keylessUnmappedLine,
   nextFileMode,
   parseCommandInput,
+  resolveOutcome,
   unmappedPromptLine,
   unmappedSkips,
 } from "./logic"
 import type {
+  ExtraLine,
   FileMode,
   InitOutput,
   ListSessionsOutput,
   MapProjectOutput,
+  OutcomeSource,
   ReportOutcome,
   ResultTone,
   RpcResult,
@@ -64,7 +66,10 @@ type UnmappedDraft = {
   ids: string[]
   /** Index into the fixed `mapEditors` pool created during setup. */
   slot: number
+  /** Server failure message (passes through untranslated); "" when none. */
   error: string
+  /** Validation flag: the directory field is empty (resolved to text at render). */
+  emptyDir: boolean
 }
 
 /** Unmapped groups past the fixed pool: shown as a manual-mapping note. */
@@ -76,6 +81,8 @@ type ShellState = {
   /** Bumped whenever a load starts or the dialog closes, so late answers drop. */
   attempt: number
   status: StatusOutput | null
+  /** Raw sessions kept so rows re-localize (e.g. "(untitled)") on language switch. */
+  rawSessions: SessionInfo[]
   sessions: SessionRow[]
   selected: Set<string>
   fileMode: FileMode | undefined
@@ -83,12 +90,15 @@ type ShellState = {
   busy: boolean
   busyKind: BusyKind
   error: string
-  outcome: ReportOutcome | null
+  /** Locale-neutral outcome inputs; resolved against the current language at render/toast time. */
+  outcome: OutcomeSource | null
+  extraLines: ExtraLine[]
   unmapped: UnmappedDraft[]
   unmappedOverflow: UnmappedOverflow[]
   /** The session ids of the Pull waiting on project mapping; undefined = Pull all. */
   unmappedRetryIds: string[] | undefined
-  initHint: string
+  /** Whether the "not initialized yet" hint shows (text resolved at render). */
+  initHint: boolean
   sanitize: boolean
 }
 
@@ -108,9 +118,13 @@ export default plugin.defineWindow((ctx) => {
   const t: Translate = (key, args) => I18n.T(key, args)
 
   const changed = ctx.CreateSignal()
-  // Language switch while the dialog is open: redraw with the new catalog.
+  // Language switch while the dialog is open: rebuild rows from raw sessions
+  // and redraw; stored outcome sources re-resolve in the new locale at render.
   I18n.Changed.Connect(() => {
-    if (Dialog.IsOpen("sync")) changed.Fire()
+    if (Dialog.IsOpen("sync")) {
+      applySessions(state.rawSessions)
+      changed.Fire()
+    }
   })
   // Fixed setup order keeps hot-reload editor identity stable: the two form
   // fields first, then one local-directory field per unmapped-project slot.
@@ -122,6 +136,7 @@ export default plugin.defineWindow((ctx) => {
     view: "sync",
     attempt: 0,
     status: null,
+    rawSessions: [],
     sessions: [],
     selected: new Set(),
     fileMode: undefined,
@@ -130,10 +145,11 @@ export default plugin.defineWindow((ctx) => {
     busyKind: null,
     error: "",
     outcome: null,
+    extraLines: [],
     unmapped: [],
     unmappedOverflow: [],
     unmappedRetryIds: undefined,
-    initHint: "",
+    initHint: false,
     sanitize: false,
   }
 
@@ -221,28 +237,16 @@ export default plugin.defineWindow((ctx) => {
     }
   }
 
-  function showError(title: string, message: string): void {
-    const outcome: ReportOutcome = {
-      tone: "error",
-      title,
-      lines: [message],
-      toastTone: "error",
-      toastTitle: title,
-      toastMessage: message,
-    }
-    state.outcome = outcome
-    showToast(outcome)
+  function showError(titleKey: string, message: string): void {
+    state.outcome = { tag: "error", titleKey, message }
+    state.extraLines = []
+    showToast(resolveOutcome(state.outcome, state.extraLines, t))
   }
 
   function applySyncReport(kind: "Push" | "Pull", report: SyncReport, selectedOnly: boolean): void {
-    const outcome = describeSyncReport(
-      kind,
-      report,
-      t,
-      kind === "Pull" ? { selectedOnly } : undefined,
-    )
-    state.outcome = outcome
-    showToast(outcome)
+    state.outcome = { tag: "sync", kind, report, selectedOnly }
+    state.extraLines = []
+    showToast(resolveOutcome(state.outcome, state.extraLines, t))
   }
 
   // ---------------------------------------------------------------------------
@@ -250,6 +254,7 @@ export default plugin.defineWindow((ctx) => {
   // ---------------------------------------------------------------------------
 
   function applySessions(sessions: readonly SessionInfo[]): void {
+    state.rawSessions = sessions.slice()
     state.sessions = buildSessionRows(sessions, t)
     if (state.selected.size === 0) return
     const present = new Set(state.sessions.map((row) => row.id))
@@ -290,10 +295,12 @@ export default plugin.defineWindow((ctx) => {
     state.loading = false
     state.error = ""
     state.outcome = null
+    state.extraLines = []
     state.unmapped = []
     state.unmappedOverflow = []
     state.unmappedRetryIds = undefined
-    state.initHint = ""
+    state.initHint = false
+    state.rawSessions = []
     state.sessions = []
     state.selected = new Set()
     state.status = null
@@ -334,14 +341,16 @@ export default plugin.defineWindow((ctx) => {
     if (!statusRes.value.configured) {
       state.loading = false
       state.view = "init"
+      state.rawSessions = []
       state.sessions = []
       state.selected = new Set()
       state.error = ""
       state.outcome = null
+      state.extraLines = []
       state.unmapped = []
       state.unmappedOverflow = []
       state.unmappedRetryIds = undefined
-      state.initHint = t("init.hintNotInitialized")
+      state.initHint = true
       if (statusRes.value.repoDir !== "" && editorText(repoDirEditor).trim() === "") {
         repoDirEditor.SetText(statusRes.value.repoDir)
       }
@@ -370,7 +379,7 @@ export default plugin.defineWindow((ctx) => {
     const res = await callRpc<ListSessionsOutput>("listSessions", {}, currentDirectory())
     if (!res.ok) {
       if (state.outcome !== null) {
-        state.outcome.lines.push(t("list.refreshFailed", { error: res.error }))
+        state.extraLines.push({ tag: "message", key: "list.refreshFailed", args: { error: res.error } })
       }
       changed.Fire()
       return
@@ -392,7 +401,7 @@ export default plugin.defineWindow((ctx) => {
     if (!res.ok) {
       state.error = res.error
       if (state.outcome !== null) {
-        state.outcome.lines.push(t("list.loadFailed", { error: res.error }))
+        state.extraLines.push({ tag: "message", key: "list.loadFailed", args: { error: res.error } })
       }
       changed.Fire()
       Toast.Error(t("toast.listSessionsFailed"), res.error)
@@ -420,7 +429,7 @@ export default plugin.defineWindow((ctx) => {
       if (state.fileMode !== undefined) input.fileMode = state.fileMode
       const res = await callRpc<SyncReport>("push", input, currentDirectory())
       if (!res.ok) {
-        showError(t("push.failed"), res.error)
+        showError("push.failed", res.error)
         return
       }
       applySyncReport("Push", res.value, false)
@@ -448,9 +457,8 @@ export default plugin.defineWindow((ctx) => {
     const groups = groupUnmapped(skips)
     if (groups.keyless.length > 0) {
       // No projectKey in the manifest: the inline dialog cannot map it.
-      const line = keylessUnmappedLine(groups.keyless, t)
-      if (state.outcome !== null) state.outcome.lines.push(line)
-      Toast.Info("opencode-sync", line)
+      state.extraLines.push({ tag: "keyless", ids: groups.keyless.slice() })
+      Toast.Info("opencode-sync", keylessUnmappedLine(groups.keyless, t))
     }
     if (groups.projects.length === 0) {
       state.unmapped = []
@@ -473,6 +481,7 @@ export default plugin.defineWindow((ctx) => {
         ids: project.ids.slice(),
         slot: draft.slot,
         error: failedErrors?.get(project.projectKey) ?? draft.error,
+        emptyDir: draft.emptyDir,
       })
     }
     // New projects take the remaining slots, prefilled with the current folder.
@@ -488,6 +497,7 @@ export default plugin.defineWindow((ctx) => {
         ids: project.ids.slice(),
         slot,
         error: failedErrors?.get(project.projectKey) ?? "",
+        emptyDir: false,
       })
     }
     next.sort(
@@ -509,13 +519,13 @@ export default plugin.defineWindow((ctx) => {
    */
   async function runPull(
     ids: string[] | undefined,
-    failureTitle: string,
+    failureTitleKey: string,
     failedErrors?: Map<string, string>,
   ): Promise<boolean> {
     const input: { sessionIds?: string[] } = ids !== undefined ? { sessionIds: ids } : {}
     const res = await callRpc<SyncReport>("pull", input, currentDirectory())
     if (!res.ok) {
-      showError(failureTitle, res.error)
+      showError(failureTitleKey, res.error)
       return false
     }
     applySyncReport("Pull", res.value, ids !== undefined)
@@ -534,7 +544,7 @@ export default plugin.defineWindow((ctx) => {
     state.unmappedRetryIds = undefined
     changed.Fire()
     try {
-      const ok = await runPull(ids, kind === "pullAll" ? t("pullAll.failed") : t("pull.failed"))
+      const ok = await runPull(ids, kind === "pullAll" ? "pullAll.failed" : "pull.failed")
       if (ok) await refreshSessionsQuietly()
     } finally {
       state.busy = false
@@ -551,9 +561,9 @@ export default plugin.defineWindow((ctx) => {
 
     let hasEmpty = false
     for (const draft of drafts) {
-      draft.error =
-        editorText(mapEditors[draft.slot]).trim() === "" ? t("map.enterDirectory") : ""
-      if (draft.error !== "") hasEmpty = true
+      draft.emptyDir = editorText(mapEditors[draft.slot]).trim() === ""
+      draft.error = ""
+      if (draft.emptyDir) hasEmpty = true
     }
     if (hasEmpty) {
       changed.Fire()
@@ -577,6 +587,7 @@ export default plugin.defineWindow((ctx) => {
         if (res.ok && res.value.ok === true) {
           mappedAny = true
           draft.error = ""
+          draft.emptyDir = false
           Toast.Success(t("map.mappedProject", { key: draft.projectKey }), directory)
         } else {
           const message = res.ok ? t("map.notConfirmed") : res.error
@@ -590,7 +601,7 @@ export default plugin.defineWindow((ctx) => {
       changed.Fire()
       if (!mappedAny) return
 
-      await runPull(state.unmappedRetryIds, t("pullRetry.failed"), failedErrors)
+      await runPull(state.unmappedRetryIds, "pullRetry.failed", failedErrors)
       await refreshSessionsQuietly()
     } finally {
       state.busy = false
@@ -602,7 +613,7 @@ export default plugin.defineWindow((ctx) => {
   async function submitInit(): Promise<void> {
     if (state.busy) return
     if (!Server.IsLive()) {
-      showError(t("init.failed"), t("offline.retry"))
+      showError("init.failed", t("offline.retry"))
       changed.Fire()
       return
     }
@@ -614,36 +625,25 @@ export default plugin.defineWindow((ctx) => {
     state.busy = true
     state.busyKind = "init"
     state.error = ""
-    state.initHint = ""
+    state.initHint = false
     changed.Fire()
     try {
       const res = await callRpc<InitOutput>("init", input, currentDirectory())
       if (!res.ok) {
-        showError(t("init.failed"), res.error)
+        showError("init.failed", res.error)
         return
       }
       const out = res.value
       const warnings = Array.isArray(out.warnings)
         ? out.warnings.filter((w) => typeof w === "string" && w.trim() !== "")
         : []
-      const lines: string[] = []
-      if (typeof out.message === "string" && out.message.trim() !== "") lines.push(out.message)
-      for (const warning of warnings) lines.push(warning)
+      const message =
+        typeof out.message === "string" && out.message.trim() !== "" ? out.message : ""
 
       if (!out.ok) {
-        const outcome: ReportOutcome = {
-          tone: "warning",
-          title: t("init.notComplete"),
-          lines: lines.length > 0 ? lines : [t("init.notCompleteServer")],
-          toastTone: "warning",
-          toastTitle: t("init.notComplete"),
-          toastMessage:
-            typeof out.message === "string" && out.message.trim() !== ""
-              ? out.message
-              : t("init.notCompleteToast"),
-        }
-        state.outcome = outcome
-        showToast(outcome)
+        state.outcome = { tag: "initNotComplete", message, warnings }
+        state.extraLines = []
+        showToast(resolveOutcome(state.outcome, state.extraLines, t))
         return
       }
 
@@ -653,24 +653,16 @@ export default plugin.defineWindow((ctx) => {
         machineId: out.machineId,
       }
       state.view = "sync"
+      state.rawSessions = []
       state.sessions = []
       state.selected = new Set()
       state.error = ""
       state.unmapped = []
       state.unmappedOverflow = []
       state.unmappedRetryIds = undefined
-      const outcome: ReportOutcome = {
-        tone: "success",
-        title: t("init.complete"),
-        lines: lines.length > 0 ? lines : [t("init.ready", { repoDir: out.repoDir })],
-        toastTone: "success",
-        toastTitle: t("toast.initialized"),
-        toastMessage:
-          typeof out.message === "string" && out.message.trim() !== ""
-            ? out.message
-            : t("init.ready", { repoDir: out.repoDir }),
-      }
-      state.outcome = outcome
+      state.outcome = { tag: "initComplete", message, warnings, repoDir: out.repoDir }
+      state.extraLines = []
+      const outcome = resolveOutcome(state.outcome, state.extraLines, t)
       Toast.Success(outcome.toastTitle, outcome.toastMessage)
       if (warnings.length > 0) Toast.Info("opencode-sync", warnings.join(" · "))
       changed.Fire()
@@ -693,15 +685,17 @@ export default plugin.defineWindow((ctx) => {
   function openSync(): void {
     state.view = "sync"
     state.status = null
+    state.rawSessions = []
     state.sessions = []
     state.selected = new Set()
     state.loading = false
     state.error = ""
     state.outcome = null
+    state.extraLines = []
     state.unmapped = []
     state.unmappedOverflow = []
     state.unmappedRetryIds = undefined
-    state.initHint = ""
+    state.initHint = false
     Dialog.Open("sync")
     changed.Fire()
     spawn(loadAll)
@@ -715,11 +709,13 @@ export default plugin.defineWindow((ctx) => {
     state.loading = false
     state.error = ""
     state.outcome = null
+    state.extraLines = []
     state.unmapped = []
     state.unmappedOverflow = []
     state.unmappedRetryIds = undefined
-    state.initHint = ""
+    state.initHint = false
     state.status = null
+    state.rawSessions = []
     state.sessions = []
     state.selected = new Set()
     Dialog.Open("sync")
@@ -847,6 +843,7 @@ export default plugin.defineWindow((ctx) => {
     const projects = state.unmapped
     const projectNodes = projects.map((draft) => {
       const count = draft.ids.length
+      const errText = draft.emptyDir ? t("map.enterDirectory") : draft.error
       return ui.col({ key: `ocsync-map-${draft.projectKey}`, w: "full", gap: 4 }, [
         ui.text(
           t("map.projectTitle", { key: draft.projectKey, count }),
@@ -863,12 +860,12 @@ export default plugin.defineWindow((ctx) => {
           editor: mapEditors[draft.slot],
           placeholder: t("map.placeholder"),
           mono: true,
-          invalid: draft.error !== "",
+          invalid: errText !== "",
           disabled: state.busy,
           w: "full",
         }),
-        draft.error !== ""
-          ? ui.text(draft.error, {
+        errText !== ""
+          ? ui.text(errText, {
               key: `ocsync-map-err-${draft.projectKey}`,
               size: 11.5,
               color: "status-danger",
@@ -961,7 +958,11 @@ export default plugin.defineWindow((ctx) => {
       }
       children.push(renderOutcome("ocsync-error", outcome))
     }
-    if (state.outcome !== null) children.push(renderOutcome("ocsync-outcome", state.outcome))
+    if (state.outcome !== null) {
+      children.push(
+        renderOutcome("ocsync-outcome", resolveOutcome(state.outcome, state.extraLines, t)),
+      )
+    }
     if (state.unmapped.length > 0) children.push(renderUnmapped(view, live))
 
     if (state.loading && state.sessions.length === 0 && state.error === "") {
@@ -1210,14 +1211,14 @@ export default plugin.defineWindow((ctx) => {
   function renderInitBody(view: View, live: boolean): UiNode {
     const children: (UiNode | null | undefined | false)[] = []
     if (!live) children.push(renderOutcome("ocsync-init-offline", offlineOutcome()))
-    if (state.initHint !== "") {
+    if (state.initHint) {
       const hint: ReportOutcome = {
         tone: "info",
         title: t("init.setupNeeded"),
-        lines: [state.initHint],
+        lines: [t("init.hintNotInitialized")],
         toastTone: "info",
         toastTitle: "opencode-sync",
-        toastMessage: state.initHint,
+        toastMessage: t("init.hintNotInitialized"),
       }
       children.push(renderOutcome("ocsync-init-hint", hint))
     }
@@ -1236,7 +1237,11 @@ export default plugin.defineWindow((ctx) => {
       }
       children.push(renderOutcome("ocsync-init-configured", configured))
     }
-    if (state.outcome !== null) children.push(renderOutcome("ocsync-init-outcome", state.outcome))
+    if (state.outcome !== null) {
+      children.push(
+        renderOutcome("ocsync-init-outcome", resolveOutcome(state.outcome, state.extraLines, t)),
+      )
+    }
 
     children.push(
       ui.text(

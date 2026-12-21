@@ -295,6 +295,86 @@ export function describeSyncReport(
 }
 
 /**
+ * Stored outcome inputs. The dialog keeps these (not resolved strings) so a
+ * live interface-language switch re-resolves every line in the new locale.
+ * Server-provided messages/warnings pass through untranslated.
+ */
+export type OutcomeSource =
+  | { tag: "sync"; kind: "Push" | "Pull"; report: SyncReport; selectedOnly: boolean }
+  | { tag: "error"; titleKey: string; message: string }
+  | { tag: "initComplete"; message: string; warnings: string[]; repoDir: string }
+  | { tag: "initNotComplete"; message: string; warnings: string[] }
+
+/** Extra inline lines appended to an outcome (kept as keys/ids, resolved late). */
+export type ExtraLine =
+  | { tag: "message"; key: string; args?: Record<string, string | number> }
+  | { tag: "keyless"; ids: string[] }
+
+function initResultLines(message: string, warnings: readonly string[]): string[] {
+  const lines: string[] = []
+  if (message !== "") lines.push(message)
+  for (const warning of warnings) lines.push(warning)
+  return lines
+}
+
+/** Resolve a stored outcome (plus extra lines) against the current locale. */
+export function resolveOutcome(
+  source: OutcomeSource,
+  extraLines: readonly ExtraLine[],
+  t: Translate,
+): ReportOutcome {
+  let outcome: ReportOutcome
+  if (source.tag === "sync") {
+    outcome = describeSyncReport(
+      source.kind,
+      source.report,
+      t,
+      source.kind === "Pull" ? { selectedOnly: source.selectedOnly } : undefined,
+    )
+  } else if (source.tag === "error") {
+    const title = t(source.titleKey)
+    outcome = {
+      tone: "error",
+      title,
+      lines: [source.message],
+      toastTone: "error",
+      toastTitle: title,
+      toastMessage: source.message,
+    }
+  } else if (source.tag === "initNotComplete") {
+    const lines = initResultLines(source.message, source.warnings)
+    outcome = {
+      tone: "warning",
+      title: t("init.notComplete"),
+      lines: lines.length > 0 ? lines : [t("init.notCompleteServer")],
+      toastTone: "warning",
+      toastTitle: t("init.notComplete"),
+      toastMessage: source.message !== "" ? source.message : t("init.notCompleteToast"),
+    }
+  } else {
+    const lines = initResultLines(source.message, source.warnings)
+    const ready = t("init.ready", { repoDir: source.repoDir })
+    outcome = {
+      tone: "success",
+      title: t("init.complete"),
+      lines: lines.length > 0 ? lines : [ready],
+      toastTone: "success",
+      toastTitle: t("toast.initialized"),
+      toastMessage: source.message !== "" ? source.message : ready,
+    }
+  }
+  if (extraLines.length > 0) {
+    outcome.lines = [
+      ...outcome.lines,
+      ...extraLines.map((line) =>
+        line.tag === "keyless" ? keylessUnmappedLine(line.ids, t) : t(line.key, line.args),
+      ),
+    ]
+  }
+  return outcome
+}
+
+/**
  * Unmapped-project skips, deduped by project key. The server enriches the
  * engine's bare `unmapped-project` reason to `unmapped-project:<projectKey>`
  * (manifest lookup) so the UI can offer mapProject without asking the user

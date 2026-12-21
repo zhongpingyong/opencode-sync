@@ -15,6 +15,7 @@ import {
   nextFileMode,
   parseCommandInput,
   projectLabel,
+  resolveOutcome,
   rpcErrorMessage,
   shortId,
   truncate,
@@ -681,5 +682,100 @@ describe("zh localization", () => {
     expect(tZh("map.projectTitle", { key: "p1", count: 3 })).toBe(
       "项目 p1 · 已跳过 3 个会话",
     )
+  })
+})
+
+describe("resolveOutcome (locale-neutral stored sources)", () => {
+  test("sync source matches describeSyncReport; extra lines append inline only", () => {
+    const rep = report({ skipped: [{ id: "s1", reason: "r" }] })
+    const source = { tag: "sync" as const, kind: "Push" as const, report: rep, selectedOnly: false }
+    const base = resolveOutcome(source, [], tEn)
+    expect(base).toEqual(describeSyncReport("Push", rep, tEn))
+    const withExtra = resolveOutcome(
+      source,
+      [{ tag: "message", key: "list.refreshFailed", args: { error: "boom" } }],
+      tEn,
+    )
+    expect(withExtra.lines).toEqual([
+      ...base.lines,
+      "Conversations list could not refresh: boom",
+    ])
+    expect(withExtra.toastMessage).toBe(base.toastMessage)
+  })
+  test("the same stored source re-resolves under a different locale", () => {
+    const source = {
+      tag: "sync" as const,
+      kind: "Push" as const,
+      report: report({ skipped: [{ id: "s1", reason: "local-newer" }] }),
+      selectedOnly: false,
+    }
+    const en = resolveOutcome(source, [], tEn)
+    const zh = resolveOutcome(source, [], tZh)
+    expect(en.title).toBe("Push complete")
+    expect(zh.title).toBe("推送完成")
+    expect(en.lines[1]).toBe("Skipped s1: local-newer")
+    expect(zh.lines[1]).toBe("已跳过 s1：local-newer")
+  })
+  test("error source localizes the title key and passes the message through", () => {
+    const source = { tag: "error" as const, titleKey: "push.failed", message: "network down" }
+    const en = resolveOutcome(source, [], tEn)
+    expect(en.tone).toBe("error")
+    expect(en.title).toBe("Push failed")
+    expect(en.toastTitle).toBe("Push failed")
+    expect(en.lines).toEqual(["network down"])
+    expect(resolveOutcome(source, [], tZh).title).toBe("推送失败")
+    expect(resolveOutcome(source, [], tZh).lines).toEqual(["network down"])
+  })
+  test("initComplete falls back to the ready line, appends warnings, keeps server message", () => {
+    const empty = {
+      tag: "initComplete" as const,
+      message: "",
+      warnings: [],
+      repoDir: "C:\\repo",
+    }
+    const en = resolveOutcome(empty, [], tEn)
+    expect(en.tone).toBe("success")
+    expect(en.title).toBe("Initialization complete")
+    expect(en.toastTitle).toBe("opencode-sync initialized")
+    expect(en.lines).toEqual(["Central repo ready at C:\\repo."])
+    expect(en.toastMessage).toBe("Central repo ready at C:\\repo.")
+    const zh = resolveOutcome(empty, [], tZh)
+    expect(zh.title).toBe("初始化完成")
+    expect(zh.lines[0]).toBe("中央仓库已就绪：C:\\repo。")
+    const withMessage = resolveOutcome({ ...empty, message: "done", warnings: ["w1"] }, [], tEn)
+    expect(withMessage.lines).toEqual(["done", "w1"])
+    expect(withMessage.toastMessage).toBe("done")
+    // Warnings alone are lines: the ready fallback only applies when empty.
+    const warningsOnly = resolveOutcome({ ...empty, warnings: ["w1"] }, [], tEn)
+    expect(warningsOnly.lines).toEqual(["w1"])
+  })
+  test("initNotComplete fallbacks are localized", () => {
+    const source = { tag: "initNotComplete" as const, message: "", warnings: [] }
+    const en = resolveOutcome(source, [], tEn)
+    expect(en.tone).toBe("warning")
+    expect(en.title).toBe("Init did not complete")
+    expect(en.lines).toEqual(["The server reported that init did not complete."])
+    expect(en.toastMessage).toBe("Initialization did not complete.")
+    const zh = resolveOutcome(source, [], tZh)
+    expect(zh.title).toBe("初始化未完成")
+    expect(zh.lines).toEqual(["服务器报告初始化未完成。"])
+    expect(zh.toastMessage).toBe("初始化未完成。")
+    const withMessage = resolveOutcome({ ...source, message: "disk full" }, [], tZh)
+    expect(withMessage.lines).toEqual(["disk full"])
+    expect(withMessage.toastMessage).toBe("disk full")
+  })
+  test("keyless extra lines resolve with the current translator", () => {
+    const source = {
+      tag: "sync" as const,
+      kind: "Pull" as const,
+      report: report({ skipped: [{ id: "a", reason: "unmapped-project" }] }),
+      selectedOnly: true,
+    }
+    const extra = [{ tag: "keyless" as const, ids: ["a", "b"] }]
+    const en = resolveOutcome(source, extra, tEn)
+    expect(en.lines[en.lines.length - 1]).toBe(keylessUnmappedLine(["a", "b"], tEn))
+    const zh = resolveOutcome(source, extra, tZh)
+    expect(zh.lines[zh.lines.length - 1]).toBe(keylessUnmappedLine(["a", "b"], tZh))
+    expect(zh.lines[zh.lines.length - 1]).toContain("2 个被跳过会话的项目键未知")
   })
 })
