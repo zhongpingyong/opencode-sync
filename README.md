@@ -17,11 +17,15 @@ No cloud service, no account: your conversations live in your repo, under your c
 opencode plugin add github:<user>/opencode-sync
 ```
 
-For local development, install from a checkout instead:
+For local development, install from a **committed** checkout via a Git file URL (absolute path):
 
 ```sh
-opencode plugin add /path/to/opencode-sync
+opencode plugin add git+file:///path/to/opencode-sync
+# Windows example:
+opencode plugin add git+file:///C:/Users/you/opencode-sync
 ```
+
+Note: on OpenCode v2.6.6, plain paths and `file:` specifiers are rejected ("Plugin target must be an npm registry package or Git package specifier") — `plugin add` accepts npm registry or Git specifiers only.
 
 Restart OpenCode (or start a new session) so the plugin loads. You should see the `opencode-sync` commands in the command palette and the `/ocsync` slash command.
 
@@ -30,7 +34,7 @@ Restart OpenCode (or start a new session) so the plugin loads. You should see th
 Run `/ocsync init` (or the **Initialize opencode-sync central repo** palette command). You are prompted for:
 
 1. **Central repo URL** — e.g. `git@github.com:you/opencode-sync.git`. Leave empty for a local-only repo (add a remote later by re-running init). **Use a PRIVATE repo.**
-2. **Local repo directory** — where the central repo lives on this machine. Default: `~/.opencode-sync`. Relative paths resolve against the current project directory.
+2. **Local repo directory** — where the central repo lives on this machine. Default: `~/.opencode-sync`. A leading `~/` expands to your home directory; other relative paths resolve against the current project directory.
 3. **Sanitize exports (optional)** — type `yes` to export conversations through the CLI's `--sanitize` flag. Esc/empty means no.
 
 What init does:

@@ -464,3 +464,101 @@ test("real git: adopting a non-git dir fetches history; local file kept; first p
   const push = await realRun("git", ["push", "-u", "origin", "HEAD"], { cwd: repoDir })
   expect(push.code).toBe(0)
 })
+
+// --- Task 11 review fixes: tilde expansion + partial-adoption resume ---------
+
+test("repoDir '~/foo' expands to the user's homedir, never a literal ~ dir", async () => {
+  const home = await tempDir("home")
+  const { opts, base } = await setup({ homeDir: () => home })
+  const out = await initSync({ repoDir: "~/foo" }, opts)
+  expect(out.repoDir).toBe(path.join(home, "foo"))
+  expect(existsSync(path.join(home, "foo", ".git"))).toBe(true)
+  // No literal "~" directory anywhere under the location dir.
+  expect(existsSync(path.join(base, "~"))).toBe(false)
+})
+
+test("repoDir '~\\foo' (Windows separator) and bare '~' also expand", async () => {
+  const home = await tempDir("home2")
+  const { opts } = await setup({ homeDir: () => home })
+  const out = await initSync({ repoDir: "~\\foo" }, opts)
+  expect(out.repoDir).toBe(path.join(home, "foo"))
+  const out2 = await initSync({ repoDir: "~" }, { ...opts, storage: fakeStorage() })
+  expect(out2.repoDir).toBe(home)
+})
+
+test("existing git repo with UNBORN HEAD (failed first adoption) retries history adoption on re-run", async () => {
+  const { opts, calls } = await setup()
+  const repoDir = path.join(opts.baseDir, "central")
+  // Simulate a first init that failed AFTER git init + remote: .git exists,
+  // HEAD unborn, local file present.
+  await mkdir(path.join(repoDir, ".git"), { recursive: true })
+  await writeFile(path.join(repoDir, "keep.txt"), "local content", "utf8")
+  const fr = fakeRun({
+    script: {
+      "git rev-parse": { code: 128, stdout: "", stderr: "fatal: ambiguous argument 'HEAD': unknown revision" },
+    },
+  })
+  const out = await initSync(
+    { repoDir, repoUrl: "git@github.com:you/opencode-sync.git" },
+    { ...opts, run: fr.run },
+  )
+  expect(out.ok).toBe(true)
+  const seq = fr.calls.filter((c) => c.cmd === "git").map((c) => c.args[0])
+  // remote (re)point, unborn check, then the FULL adoption sequence.
+  expect(seq).toEqual([
+    "--version", "ls-remote", "remote", "remote", "rev-parse", "fetch", "reset", "ls-files", "branch", "branch",
+  ])
+  expect(await readFile(path.join(repoDir, "keep.txt"), "utf8")).toBe("local content")
+  expect(calls.length).toBe(0) // the setup fake was replaced; nothing leaked to it
+})
+
+test("existing git repo WITH commits is never reset: remote only (no loss path)", async () => {
+  const { opts } = await setup()
+  const repoDir = path.join(opts.baseDir, "central")
+  await mkdir(path.join(repoDir, ".git"), { recursive: true })
+  const fr = fakeRun() // rev-parse succeeds (HEAD born) by default
+  const out = await initSync(
+    { repoDir, repoUrl: "git@github.com:you/opencode-sync.git" },
+    { ...opts, run: fr.run },
+  )
+  expect(out.ok).toBe(true)
+  const seq = fr.calls.filter((c) => c.cmd === "git").map((c) => c.args[0])
+  expect(seq).toEqual(["--version", "ls-remote", "remote", "remote", "rev-parse"])
+})
+
+test("real git: re-run after a failed first adoption (init+remote only) completes history adoption; first push succeeds", async () => {
+  const { bare, sha } = await seedBareRemote()
+  const base = await tempDir("real-resume")
+  const repoDir = path.join(base, "central")
+  await mkdir(repoDir, { recursive: true })
+  await writeFile(path.join(repoDir, "keep.txt"), "precious local", "utf8")
+  // Simulate the partial first init: git init + remote add, then "failure"
+  // before fetch/reset ever ran. HEAD is unborn.
+  expect((await realRun("git", ["init"], { cwd: repoDir })).code).toBe(0)
+  expect((await realRun("git", ["remote", "add", "origin", bare], { cwd: repoDir })).code).toBe(0)
+  expect((await realRun("git", ["rev-parse", "--verify", "HEAD"], { cwd: repoDir })).code).not.toBe(0)
+
+  const fr = fakeRun()
+  const out = await initSync(
+    { repoDir, repoUrl: bare },
+    {
+      storage: fakeStorage(),
+      baseDir: base,
+      defaultRepoDir: repoDir,
+      run: hybridRun(fr.cli),
+      cliPath: () => fr.cli,
+      hostname: () => "realhost",
+      newSuffix: () => "abcdabcd",
+    },
+  )
+  expect(out.ok).toBe(true)
+  // History adopted on the RE-RUN: HEAD is the remote commit, seed restored.
+  const head = (await realRun("git", ["rev-parse", "HEAD"], { cwd: repoDir })).stdout.trim()
+  expect(head).toBe(sha)
+  expect(existsSync(path.join(repoDir, "seed.txt"))).toBe(true)
+  expect(await readFile(path.join(repoDir, "keep.txt"), "utf8")).toBe("precious local")
+  // First push works.
+  expect((await realRun("git", ["add", "keep.txt"], { cwd: repoDir })).code).toBe(0)
+  expect((await realRun("git", ["commit", "-m", "adopt local"], { cwd: repoDir })).code).toBe(0)
+  expect((await realRun("git", ["push", "-u", "origin", "HEAD"], { cwd: repoDir })).code).toBe(0)
+})

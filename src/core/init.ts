@@ -13,7 +13,9 @@
  *   place, so a failed init leaves the machine unconfigured and a re-run
  *   completes the setup. Re-running adopts the existing repo and reuses the
  *   stored machineId; another machine's config.machineId claim is never
- *   overwritten.
+ *   overwritten. A partial adoption (init+remote succeeded, fetch/reset
+ *   failed) is resumed on re-run: an UNBORN HEAD triggers history adoption
+ *   again; a repo WITH commits is never reset (no loss path).
  * - machineId derivation: sanitized hostname + random suffix (e.g.
  *   `desktop-3f9c2a1b`), persisted in LOCAL storage — never in the shared
  *   config as this machine's identity (a pulled config must not flip it).
@@ -32,7 +34,7 @@
 import { randomUUID } from "node:crypto"
 import { existsSync } from "node:fs"
 import { mkdir } from "node:fs/promises"
-import { hostname as osHostname, tmpdir } from "node:os"
+import { hostname as osHostname, homedir as osHomedir, tmpdir } from "node:os"
 import path from "node:path"
 import { run as realRun } from "./exec"
 import {
@@ -74,6 +76,8 @@ export type InitOptions = {
   run?: RunFn
   cliPath?: () => string
   hostname?: () => string
+  /** Home directory for `~` expansion in repoDir (default: os.homedir()). */
+  homeDir?: () => string
   /** Random suffix source for a NEW machineId (default: 8 hex chars of a UUID). */
   newSuffix?: () => string
 }
@@ -153,10 +157,46 @@ async function check(
   return { stdout: result.stdout, stderr: result.stderr }
 }
 
+/**
+ * True when HEAD is UNBORN (no commits yet): `rev-parse --verify HEAD` exits
+ * non-zero. Used to resume a partial adoption safely — with no local commits
+ * a mixed reset cannot lose history. If the check itself cannot run, assume
+ * born (conservative: never reset a repo we cannot inspect).
+ */
+async function headUnborn(dir: string, run: RunFn): Promise<boolean> {
+  try {
+    const r = await run("git", ["rev-parse", "--verify", "HEAD"], { cwd: dir })
+    return r.code !== 0
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Adopt remote history into an existing dir WITHOUT touching local files:
+ * fetch, mixed reset (HEAD + index only), restore remote-tracked files missing
+ * locally (existing same-name local files stay visible modifications, never a
+ * silent overwrite), then match the remote's default branch and track it so
+ * the first push/pull works.
+ */
+async function adoptRemoteHistory(
+  dir: string,
+  remoteHead: string,
+  remoteBranch: string,
+  run: RunFn,
+): Promise<void> {
+  await gitFetch(dir, run)
+  await gitResetMixed(dir, remoteHead, run)
+  await gitCheckoutPaths(dir, await gitListDeleted(dir, run), run)
+  await gitRenameBranch(dir, remoteBranch, run)
+  await gitSetUpstream(dir, `origin/${remoteBranch}`, run)
+}
+
 export async function initSync(input: InitInput, opts: InitOptions): Promise<InitResult> {
   const run = opts.run ?? realRun
   const cliPath = opts.cliPath ?? opencodeCliPath
   const hostname = opts.hostname ?? osHostname
+  const homeDir = opts.homeDir ?? osHomedir
   const newSuffix = opts.newSuffix ?? (() => randomUUID().slice(0, 8))
 
   // Resolve inputs. Relative paths resolve against baseDir (the location
@@ -165,7 +205,16 @@ export async function initSync(input: InitInput, opts: InitOptions): Promise<Ini
     storedString(input.repoDir) ??
     storedString(await opts.storage.get(STORAGE_KEYS.repoDir)) ??
     opts.defaultRepoDir
-  const repoDir = path.resolve(opts.baseDir, rawDir)
+  // A leading `~/` (or `~\`, or bare `~`) means the user's home directory —
+  // the init prompt suggests `~/.opencode-sync`, so typing it must not create
+  // a literal `~` dir inside the project.
+  const expandedDir =
+    rawDir === "~"
+      ? homeDir()
+      : rawDir.startsWith("~/") || rawDir.startsWith("~\\")
+        ? path.join(homeDir(), rawDir.slice(2))
+        : rawDir
+  const repoDir = path.resolve(opts.baseDir, expandedDir)
   const rawUrl = storedString(input.repoUrl?.trim())
   const repoUrl = rawUrl === undefined ? undefined : looksLikeUrl(rawUrl) ? rawUrl : path.resolve(opts.baseDir, rawUrl)
 
@@ -207,22 +256,23 @@ export async function initSync(input: InitInput, opts: InitOptions): Promise<Ini
       // Existing git repo: (re)point origin. History reconciliation is left
       // to push/pull, which surface readable git errors on divergence.
       await gitSetRemote(repoDir, repoUrl, run)
+      // Resume a PARTIAL adoption: if a previous init failed after
+      // init+remote (fetch/reset never ran), HEAD is still unborn. With no
+      // local commits, re-running adoption is safe (working tree untouched).
+      // A repo WITH commits is never reset here — no loss path.
+      if (
+        remoteHead !== undefined &&
+        remoteBranch !== undefined &&
+        (await headUnborn(repoDir, run))
+      ) {
+        await adoptRemoteHistory(repoDir, remoteHead, remoteBranch, run)
+      }
     } else if (existsSync(repoDir)) {
       // Existing NON-git dir: adopt it (never clone over user content).
       await gitInit(repoDir, run)
       await gitSetRemote(repoDir, repoUrl, run)
       if (remoteHead !== undefined && remoteBranch !== undefined) {
-        // Adopt the remote history WITHOUT touching local files: mixed reset
-        // moves HEAD + index only; then match the remote's branch name and
-        // track it so the first push/pull works.
-        await gitFetch(repoDir, run)
-        await gitResetMixed(repoDir, remoteHead, run)
-        // Restore remote-tracked files the local dir never had; EXISTING local
-        // files are never touched (a same-name local file stays a visible
-        // modification, never a silent overwrite).
-        await gitCheckoutPaths(repoDir, await gitListDeleted(repoDir, run), run)
-        await gitRenameBranch(repoDir, remoteBranch, run)
-        await gitSetUpstream(repoDir, `origin/${remoteBranch}`, run)
+        await adoptRemoteHistory(repoDir, remoteHead, remoteBranch, run)
       }
     } else {
       await mkdir(path.dirname(repoDir), { recursive: true })
