@@ -14,8 +14,10 @@ No cloud service, no account: your conversations live in your repo, under your c
 ## Install
 
 ```sh
-opencode plugin add github:<user>/opencode-sync
+opencode plugin add github:zhongpingyong/opencode-sync
 ```
+
+Working from your own fork? Replace `zhongpingyong` with your GitHub username.
 
 For local development, install from a **committed** checkout via a Git file URL (absolute path):
 
