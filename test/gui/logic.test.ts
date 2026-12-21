@@ -630,9 +630,9 @@ describe("zh localization", () => {
     expect(fileModeLabel("session", tZh)).toBe("session")
     expect(fileModeDescription(undefined, tZh)).toContain("仓库默认")
     expect(fileModeDescription(undefined, tZh)).toBe(
-      "推送现在收集文件：仓库默认（中央仓库配置的默认值）。",
+      "推送时将收集文件：仓库默认（中央仓库配置的默认值）。",
     )
-    expect(fileModeDescription("directory", tZh)).toBe("推送现在收集文件：directory。")
+    expect(fileModeDescription("directory", tZh)).toBe("推送时将收集文件：directory。")
   })
   test("unmapped prompt and keyless lines are localized with placeholders filled", () => {
     const prompt = unmappedPromptLine(
@@ -645,7 +645,7 @@ describe("zh localization", () => {
     expect(prompt).toContain("需要项目映射：p1, p2")
     expect(prompt).toContain("映射并重试拉取")
     const keyless = keylessUnmappedLine(["a", "b", "c", "d", "e"], tZh)
-    expect(keyless).toContain("有 5 个被跳过的会话项目键未知")
+    expect(keyless).toContain("5 个被跳过会话的项目键未知")
     expect(keyless).toContain("（a, b, c，另 +2 个）")
   })
   test("untitled session rows use the zh catalog", () => {
@@ -667,5 +667,19 @@ describe("zh localization", () => {
     expect(
       rpcErrorMessage({ ok: false, status: 400, json: { message: "repository not configured" } }, tZh),
     ).toBe("repository not configured")
+  })
+  test("plural forms resolve via numeric count (en one/other, zh other)", () => {
+    expect(tEn("map.projectTitle", { key: "p1", count: 1 })).toBe(
+      "Project p1 · 1 conversation skipped",
+    )
+    expect(tEn("map.projectTitle", { key: "p1", count: 2 })).toBe(
+      "Project p1 · 2 conversations skipped",
+    )
+    expect(tZh("map.projectTitle", { key: "p1", count: 1 })).toBe(
+      "项目 p1 · 已跳过 1 个会话",
+    )
+    expect(tZh("map.projectTitle", { key: "p1", count: 3 })).toBe(
+      "项目 p1 · 已跳过 3 个会话",
+    )
   })
 })
