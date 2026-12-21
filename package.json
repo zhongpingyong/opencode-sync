@@ -1,6 +1,6 @@
 {
   "name": "opencode-sync",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "OpenCode plugin (/ocsync): sync selected conversations and their generated files between machines via a user-owned GitHub repo.",
   "license": "MIT",
   "type": "module",

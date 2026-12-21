@@ -1,7 +1,7 @@
 #:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
 id = "opencode-sync"
 name = "opencode-sync"
-version = "0.3.0"
+version = "0.3.1"
 contract = "1.22"
 entry = "init.ts"
 description = "Sync selected OpenCode conversations and their generated files through your private GitHub repo (/ocsync)."
