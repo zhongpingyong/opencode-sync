@@ -302,9 +302,10 @@ test("existing non-git dir with remote history is adopted: fetch + reset keeps l
   expect(out.ok).toBe(true)
   const seq = calls.filter((c) => c.cmd === "git").map((c) => c.args[0])
   // prereqs first, then: init, remote list + add (gitSetRemote), fetch, reset,
-  // ls-files (missing-file restore list), branch rename, upstream.
+  // ls-files (missing-file restore list), branch rename, upstream, then the
+  // config+manifest commit (add + commit) that keeps the tree clean.
   expect(seq).toEqual([
-    "--version", "ls-remote", "init", "remote", "remote", "fetch", "reset", "ls-files", "branch", "branch",
+    "--version", "ls-remote", "init", "remote", "remote", "fetch", "reset", "ls-files", "branch", "branch", "add", "commit",
   ])
   const reset = calls.find((c) => c.args[0] === "reset")
   expect(reset?.args).toEqual(["reset", "--mixed", "1111111111111111111111111111111111111111"])
@@ -326,7 +327,7 @@ test("existing non-git dir with EMPTY remote: init + remote only, no reset", asy
   )
   expect(out.ok).toBe(true)
   const seq = fr.calls.filter((c) => c.cmd === "git").map((c) => c.args[0])
-  expect(seq).toEqual(["--version", "ls-remote", "init", "remote", "remote"])
+  expect(seq).toEqual(["--version", "ls-remote", "init", "remote", "remote", "add", "commit"])
 })
 
 test("--sanitize wires into config; a later init without it never disables it", async () => {
@@ -454,9 +455,9 @@ test("real git: adopting a non-git dir fetches history; local file kept; first p
   expect(out.ok).toBe(true)
   // Local content survived the adoption.
   expect(await readFile(path.join(repoDir, "keep.txt"), "utf8")).toBe("precious local")
-  // History adopted: HEAD is the remote's commit, seed.txt present.
-  const head = (await realRun("git", ["rev-parse", "HEAD"], { cwd: repoDir })).stdout.trim()
-  expect(head).toBe(sha)
+  // History adopted: the remote's seed commit is an ancestor of HEAD (init adds
+  // a config+manifest commit on top so the tree is clean), seed.txt restored.
+  expect((await realRun("git", ["merge-base", "--is-ancestor", sha, "HEAD"], { cwd: repoDir })).code).toBe(0)
   expect(existsSync(path.join(repoDir, "seed.txt"))).toBe(true)
   // The FIRST push works (no non-fast-forward rejection): commit keep.txt, push.
   expect((await realRun("git", ["add", "keep.txt"], { cwd: repoDir })).code).toBe(0)
@@ -504,9 +505,10 @@ test("existing git repo with UNBORN HEAD (failed first adoption) retries history
   )
   expect(out.ok).toBe(true)
   const seq = fr.calls.filter((c) => c.cmd === "git").map((c) => c.args[0])
-  // remote (re)point, unborn check, then the FULL adoption sequence.
+  // remote (re)point, unborn check, then the FULL adoption sequence, then the
+  // config+manifest commit (add + commit).
   expect(seq).toEqual([
-    "--version", "ls-remote", "remote", "remote", "rev-parse", "fetch", "reset", "ls-files", "branch", "branch",
+    "--version", "ls-remote", "remote", "remote", "rev-parse", "fetch", "reset", "ls-files", "branch", "branch", "add", "commit",
   ])
   expect(await readFile(path.join(repoDir, "keep.txt"), "utf8")).toBe("local content")
   expect(calls.length).toBe(0) // the setup fake was replaced; nothing leaked to it
@@ -523,7 +525,7 @@ test("existing git repo WITH commits is never reset: remote only (no loss path)"
   )
   expect(out.ok).toBe(true)
   const seq = fr.calls.filter((c) => c.cmd === "git").map((c) => c.args[0])
-  expect(seq).toEqual(["--version", "ls-remote", "remote", "remote", "rev-parse"])
+  expect(seq).toEqual(["--version", "ls-remote", "remote", "remote", "rev-parse", "add", "commit"])
 })
 
 test("real git: re-run after a failed first adoption (init+remote only) completes history adoption; first push succeeds", async () => {
@@ -552,9 +554,9 @@ test("real git: re-run after a failed first adoption (init+remote only) complete
     },
   )
   expect(out.ok).toBe(true)
-  // History adopted on the RE-RUN: HEAD is the remote commit, seed restored.
-  const head = (await realRun("git", ["rev-parse", "HEAD"], { cwd: repoDir })).stdout.trim()
-  expect(head).toBe(sha)
+  // History adopted on the RE-RUN: the remote commit is an ancestor of HEAD
+  // (init adds a config+manifest commit on top), seed restored.
+  expect((await realRun("git", ["merge-base", "--is-ancestor", sha, "HEAD"], { cwd: repoDir })).code).toBe(0)
   expect(existsSync(path.join(repoDir, "seed.txt"))).toBe(true)
   expect(await readFile(path.join(repoDir, "keep.txt"), "utf8")).toBe("precious local")
   // First push works.

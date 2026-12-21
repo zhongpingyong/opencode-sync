@@ -347,6 +347,27 @@ export default Plugin.define({
             path.resolve(ctx.location.directory, inp.directory),
           )
           await config.writeConfig(repoDir, next)
+          // Mirror the engine's manifest discipline: commit the shared config so
+          // the working tree stays CLEAN for the next git.pull (an uncommitted
+          // config makes a remote config change abort EVERY later sync), and
+          // deliver it best-effort. A failed push never aborts the mapping — the
+          // local commit is delivered by the next sync. No remote (local-only
+          // repo) means nothing to deliver yet; skip the push quietly.
+          await git.gitAdd(repoDir, ["sync.config.json"])
+          try {
+            await git.gitCommit(repoDir, `opencode-sync: map project ${inp.projectKey} (${machineId})`)
+          } catch (err) {
+            if (!(err instanceof git.NothingToCommitError)) throw err
+          }
+          if (await git.gitHasRemote(repoDir)) {
+            try {
+              await git.gitPush(repoDir)
+            } catch (err) {
+              console.warn(
+                `opencode-sync: mapProject committed locally but push failed (will deliver on next sync): ${errorMessage(err)}`,
+              )
+            }
+          }
           return { ok: true }
         } catch (err) {
           const message = errorMessage(err)

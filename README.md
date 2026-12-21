@@ -41,7 +41,7 @@ What init does:
 
 - Checks prerequisites **before creating anything**: git runs, the OpenCode CLI resolves and runs, and (with a URL) the remote is reachable (`git ls-remote`). Missing git, a missing CLI or an auth failure produce an actionable error and leave nothing half-initialized.
 - Clones the remote, or creates a local repo. An **existing non-git directory is adopted, never overwritten**: init fetches the remote history and adopts it with a mixed reset (your local files are kept; remote files missing locally are restored), so the first push works.
-- Writes `sync.config.json` and an empty `manifest.json` (existing ones are kept).
+- Writes `sync.config.json` and an empty `manifest.json` (existing ones are kept) and **commits them**, so the working tree is clean and the first push delivers them.
 - Establishes this machine's **machineId**: sanitized hostname + random suffix (e.g. `desktop-3f9c2a1b`), stored in OpenCode's local plugin storage — a config pulled from another machine can never flip your identity. The shared config records only the *first* machine that initialized the repo.
 
 Init is **idempotent and resumable**: local identity is recorded last, so a failed init leaves the machine unconfigured and a re-run completes the setup. Re-running reuses the stored machineId and repo.
@@ -67,7 +67,7 @@ Init is **idempotent and resumable**: local identity is recorded last, so a fail
 
 ### Project mappings
 
-Sessions are matched to projects by a stable `projectKey`. New sessions derive the key from the OpenCode project id; existing manifest entries keep their stored key (v1 choice: keys are never rewritten, so history stays stable across machines). Each machine records its own local directory per project in `sync.config.json`; if a project is unmapped on this machine, Pull prompts you to map it (defaults to the current project directory) and retries.
+Sessions are matched to projects by a stable `projectKey`. New sessions derive the key from the OpenCode project id; existing manifest entries keep their stored key (v1 choice: keys are never rewritten, so history stays stable across machines). Each machine records its own local directory per project in `sync.config.json`; if a project is unmapped on this machine, Pull prompts you to map it (defaults to the current project directory) and retries. Mapping a project commits the shared config and pushes it best-effort, so the mapping reaches the central repo and the working tree stays clean for the next sync.
 
 ## What syncs
 
@@ -82,7 +82,7 @@ Sessions are matched to projects by a stable `projectKey`. New sessions derive t
 - **No deletion propagation**: Pull is additive for files and never deletes local sessions that are absent from the repo. Replacing a newer incoming session backs up the local version first; if the import fails, the backup is restored automatically.
 - **Conflicts = live-updated compare**: incoming vs local is decided by the session's live `updated` timestamp, not stale manifest data. A locally newer session (including unrecorded local children) is skipped (`local-newer`) and restored from backup, never silently clobbered.
 - **Running sessions are never touched**: a session (or any descendant) that is running is skipped; the check is re-run immediately before any destructive delete.
-- **Failed pushes lose nothing**: the local commit stays pending and is delivered on retry; the remote ref never moves on failure.
+- **Failed pushes lose nothing**: the local commit stays pending and the remote ref never moves on failure. A retry delivers the pending commit when the remote is **unchanged**. If the remote **advanced and the histories diverged**, the merge is aborted cleanly — no stuck state, your pending commit intact — and reported as an actionable error; reconcile manually or retry (automatic reconciliation is a planned enhancement).
 - **Path safety**: collected/restored file paths must stay inside the project/destination (lexical + symlink checks); nothing is written outside its root.
 
 ## Privacy

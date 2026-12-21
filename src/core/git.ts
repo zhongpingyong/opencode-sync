@@ -35,6 +35,32 @@ export class NothingToCommitError extends GitError {
 }
 
 /**
+ * `git pull` hit a content conflict because the remote advanced and the
+ * histories diverged. The in-progress merge was aborted (no stuck MERGE_HEAD,
+ * the pending local commit is intact), so the repo is RECOVERABLE: reconcile
+ * manually or retry. Deterministic auto-reconciliation is a future enhancement
+ * (v2); abort-and-report is the accepted v1 floor. `aborted` records whether the
+ * automatic abort succeeded so the message never overclaims a clean recovery.
+ */
+export class DivergedHistoryError extends GitError {
+  constructor(
+    dir: string,
+    failure: GitFailure,
+    readonly aborted: boolean,
+  ) {
+    super(
+      `git pull in ${dir}: the remote advanced and histories diverged (merge conflict). ` +
+        (aborted
+          ? "The merge was aborted — no stuck state remains and your pending commit is intact. "
+          : "WARNING: the merge could not be aborted automatically; resolve the unmerged state manually. ") +
+        "Reconcile manually or retry; automatic reconciliation is a future enhancement.",
+      failure,
+    )
+    this.name = "DivergedHistoryError"
+  }
+}
+
+/**
  * Invoke git with an exact arg array (never a shell string), cwd set to the
  * repo directory. Throws GitError on non-zero exit; spawn failures reject
  * from `run` itself.
@@ -155,9 +181,78 @@ export async function gitPush(dir: string, run?: RunFn): Promise<void> {
   await git(dir, ["push", "-u", "origin", "HEAD"], run)
 }
 
-/** Pull the configured upstream into the current branch. */
+/**
+ * True when HEAD is UNBORN (no commits yet): `rev-parse --verify HEAD` exits
+ * non-zero. A fresh init or a clone of an empty remote has nothing to pull.
+ */
+export async function gitHeadUnborn(dir: string, run?: RunFn): Promise<boolean> {
+  const exec = run ?? realRun
+  const r = await exec("git", ["rev-parse", "--verify", "HEAD"], { cwd: dir })
+  return r.code !== 0
+}
+
+/** True when the current branch has an upstream tracking branch (`@{u}` resolves). */
+export async function gitHasUpstream(dir: string, run?: RunFn): Promise<boolean> {
+  const exec = run ?? realRun
+  const r = await exec("git", ["rev-parse", "--abbrev-ref", "@{u}"], { cwd: dir })
+  return r.code === 0
+}
+
+/** Abort an in-progress merge, restoring the pre-merge HEAD + working tree. */
+export async function gitMergeAbort(dir: string, run?: RunFn): Promise<void> {
+  await git(dir, ["merge", "--abort"], run)
+}
+
+/**
+ * True when a merge left unmerged entries: MERGE_HEAD resolves OR the
+ * unmerged-path filter (`--diff-filter=U`) lists files. This is the authoritative
+ * signal that a pull failed INTO a conflict (vs. a pre-merge refusal or a
+ * transport failure, which leave no unmerged state).
+ */
+async function hasUnmergedState(dir: string, run?: RunFn): Promise<boolean> {
+  const exec = run ?? realRun
+  const mh = await exec("git", ["rev-parse", "-q", "--verify", "MERGE_HEAD"], { cwd: dir })
+  if (mh.code === 0) return true
+  const u = await exec("git", ["diff", "--name-only", "--diff-filter=U"], { cwd: dir })
+  return u.code === 0 && u.stdout.trim() !== ""
+}
+
+/**
+ * Pull the configured upstream into the current branch.
+ *
+ * First-sync states with genuinely NOTHING to pull are no-ops, not failures:
+ * an unborn HEAD (fresh init / clone of an empty remote) or no upstream tracking
+ * branch (a local repo that only later got a remote). `git push -u` establishes
+ * tracking, after which pulls work normally. An empty-remote pull signature
+ * ("no such ref was fetched") is likewise tolerated. Real pull failures
+ * (transport/auth, a dirty-tree refusal, divergence) are NEVER swallowed.
+ *
+ * A merge conflict is aborted (Fix 3) so no stuck MERGE_HEAD remains, then
+ * surfaced as an actionable DivergedHistoryError; the pending commit is intact.
+ */
 export async function gitPull(dir: string, run?: RunFn): Promise<void> {
-  await git(dir, ["pull"], run)
+  if (await gitHeadUnborn(dir, run)) return
+  if (!(await gitHasUpstream(dir, run))) return
+  try {
+    await git(dir, ["pull"], run)
+  } catch (err) {
+    if (err instanceof GitError) {
+      // Born HEAD + tracking config, but the remote has no ref to merge yet.
+      if (/no such ref was fetched/i.test(err.failure.stderr)) return
+      // A conflict left unmerged entries: abort so the repo is recoverable,
+      // then report divergence actionably (never silent, never stuck).
+      if (await hasUnmergedState(dir, run)) {
+        let aborted = true
+        try {
+          await gitMergeAbort(dir, run)
+        } catch {
+          aborted = false
+        }
+        throw new DivergedHistoryError(dir, err.failure, aborted)
+      }
+    }
+    throw err
+  }
 }
 
 /**

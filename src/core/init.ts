@@ -38,8 +38,10 @@ import { hostname as osHostname, homedir as osHomedir, tmpdir } from "node:os"
 import path from "node:path"
 import { run as realRun } from "./exec"
 import {
+  gitAdd,
   gitCheckoutPaths,
   gitClone,
+  gitCommit,
   gitFetch,
   gitInit,
   gitListDeleted,
@@ -47,6 +49,7 @@ import {
   gitResetMixed,
   gitSetRemote,
   gitSetUpstream,
+  NothingToCommitError,
 } from "./git"
 import { opencodeCliPath } from "./paths"
 import * as config from "./config"
@@ -300,6 +303,18 @@ export async function initSync(input: InitInput, opts: InitOptions): Promise<Ini
   // Ensure an empty manifest exists; NEVER overwrite an existing one.
   if (!existsSync(path.join(repoDir, "manifest.json"))) {
     await manifest.writeManifest(repoDir, await manifest.readManifest(repoDir))
+  }
+
+  // Commit the shared config + manifest so the working tree is CLEAN for the
+  // first git.pull and the first push delivers them (mirrors the engine's
+  // manifest discipline). An uncommitted shared config would make a later
+  // remote config change abort every sync. A re-run with unchanged files is a
+  // no-op (NothingToCommit). init does not push: the first sync delivers it.
+  await gitAdd(repoDir, ["sync.config.json", "manifest.json"], run)
+  try {
+    await gitCommit(repoDir, `opencode-sync: init central repo (${machineId})`, run)
+  } catch (err) {
+    if (!(err instanceof NothingToCommitError)) throw err
   }
 
   // Local identity LAST: a failure above leaves the machine unconfigured,
