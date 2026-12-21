@@ -71,6 +71,21 @@ Init is **idempotent and resumable**: local identity is recorded last, so a fail
 
 Sessions are matched to projects by a stable `projectKey`. New sessions derive the key from the OpenCode project id; existing manifest entries keep their stored key (v1 choice: keys are never rewritten, so history stays stable across machines). Each machine records its own local directory per project in `sync.config.json`; if a project is unmapped on this machine, Pull prompts you to map it (defaults to the current project directory) and retries. Mapping a project commits the shared config and pushes it best-effort, so the mapping reaches the central repo and the working tree stays clean for the next sync.
 
+## Desktop GUI (`/ocsync` dialog)
+
+The OpenCode **Desktop** app loads a window-half GUI shell from `gui/` (exported as `./gui-experimental`, targeting GUI plugin contract **1.22**). It opens the same backend through `Server.RpcAsync("opencode-sync", …)` — no separate sync engine.
+
+- Run `/ocsync` in Desktop to open the sync dialog. If this machine isn't initialized yet, the dialog shows the **init form** (repo URL, local repo dir, sanitize) instead.
+- `/ocsync init` (or the **opencode-sync: Initialize central repo** palette command) opens the init form directly.
+- The sync view lists conversations (newest first) with **multi-select** checkboxes, plus **Select all / Clear**.
+- Footer actions: **Push selected**, **Pull selected**, **Pull all**, **Refresh**, and a **Files** button that cycles `repo default → session → directory`.
+- When a Pull skips sessions for an **unmapped project**, the dialog shows an inline local-directory field per project (prefilled with the current folder) and a **Map & retry Pull** button: it calls `mapProject` for each, then retries the same Pull. Projects past the inline field limit (or with an unknown key) get a manual-mapping note.
+- Results and errors appear inline in the dialog and as toasts.
+
+First load: Desktop lists the plugin's provenance and requested capability (`server-rpc`) and asks you to **approve** it (approval is keyed to the files' SHA-256, so editing the GUI files prompts re-approval). The GUI shell only requests `server-rpc`; all reads/writes go through the existing server RPC contract.
+
+The GUI folder is self-contained (`gui/plugin.toml`, `gui/init.ts`, `gui/logic.ts`): Desktop's loader reads only files inside the plugin folder, and `logic.ts` holds the pure, unit-tested helpers.
+
 ## What syncs
 
 - The **session tree**: the selected conversation and all its child sessions, as OpenCode export bundles (`{info, messages}` JSON).
@@ -110,6 +125,7 @@ Sessions are matched to projects by a stable `projectKey`. New sessions derive t
 bun install
 bun test          # headless unit/integration suite (no network, no live session import/delete)
 bunx tsc --noEmit
+bunx tsc --noEmit -p gui/tsconfig.json   # Desktop GUI shell against contract 1.22 types
 ```
 
 ## License

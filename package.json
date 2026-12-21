@@ -6,13 +6,15 @@
   "type": "module",
   "files": [
     "src",
+    "gui",
     "README.md",
     "LICENSE"
   ],
   "exports": {
     ".": "./src/server/index.ts",
     "./rpc": "./src/rpc.ts",
-    "./tui": "./src/tui/index.tsx"
+    "./tui": "./src/tui/index.tsx",
+    "./gui-experimental": "./gui/plugin.toml"
   },
   "scripts": {
     "test": "bun test"

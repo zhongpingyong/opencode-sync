@@ -1,0 +1,419 @@
+/**
+ * Pure helpers and types for the opencode-sync Desktop GUI shell.
+ *
+ * No host/runtime imports live here: every function is unit-testable with
+ * `bun:test` and consumed by `init.ts`. Shapes mirror
+ * the RPC contract in `src/rpc.ts` / core types in `src/core/types.ts` so the
+ * GUI folder stays self-contained when OpenCode Desktop loads it.
+ */
+
+export type FileMode = "session" | "directory"
+
+export type SessionInfo = {
+  id: string
+  title: string
+  updated: number
+  created: number
+  projectId: string
+  directory: string
+  parentID?: string
+}
+
+export type SyncReport = {
+  pushed: string[]
+  pulled: string[]
+  skipped: { id: string; reason: string }[]
+  errors: { id: string; error: string }[]
+}
+
+export type StatusOutput = {
+  configured: boolean
+  repoDir: string
+  machineId: string
+}
+
+export type InitOutput = {
+  ok: boolean
+  repoDir: string
+  machineId: string
+  message: string
+  warnings: string[]
+}
+
+export type ListSessionsOutput = { sessions: SessionInfo[] }
+export type MapProjectOutput = { ok: boolean }
+
+export type InitInput = {
+  repoUrl?: string
+  repoDir?: string
+  sanitize?: boolean
+}
+
+export type ResultTone = "info" | "success" | "warning" | "error"
+
+export type SessionRow = {
+  id: string
+  title: string
+  description: string
+  help: string
+  updated: number
+  directory: string
+}
+
+export type UnmappedSkip = { id: string; projectKey?: string }
+
+export type UnmappedProject = {
+  projectKey: string
+  ids: string[]
+}
+
+export type UnmappedGroups = {
+  keyless: string[]
+  projects: UnmappedProject[]
+}
+
+export type ReportOutcome = {
+  tone: ResultTone
+  title: string
+  lines: string[]
+  toastTone: ResultTone
+  toastTitle: string
+  toastMessage: string
+}
+
+/** Structural subset of the Desktop `ServerResponse` returned by `Server.RpcAsync`. */
+export type ServerResponseLike = {
+  ok: boolean
+  status: number
+  json?: unknown
+  text?: string
+  error?: string
+}
+
+export type RpcResult<T> = { ok: true; value: T } | { ok: false; error: string }
+
+const pad = (n: number): string => String(n).padStart(2, "0")
+
+/** Epoch ms -> "YYYY-MM-DD HH:mm" in local time; no locale/ICU dependence. */
+export function formatUpdated(ms: number): string {
+  const d = new Date(ms)
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+/** Last path component of a directory, tolerating both / and \ separators. */
+export function projectLabel(directory: string): string {
+  const trimmed = directory.replace(/[\\/]+$/, "")
+  const i = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"))
+  const base = i >= 0 ? trimmed.slice(i + 1) : trimmed
+  return base === "" ? directory : base
+}
+
+/** Shortened session id for toasts and detail lines (ids are long). */
+export function shortId(id: string): string {
+  return id.length <= 20 ? id : `${id.slice(0, 17)}…`
+}
+
+/** Ellipsis truncation that keeps at most `max` characters. */
+export function truncate(text: string, max: number): string {
+  if (max <= 0) return ""
+  return text.length <= max ? text : `${text.slice(0, max - 1)}…`
+}
+
+/**
+ * Rows for the multi-select conversation list: title + updated + project
+ * label, newest first (display title, updated timestamp, then id).
+ */
+export function buildSessionRows(sessions: readonly SessionInfo[]): SessionRow[] {
+  return sessions
+    .map((s) => ({
+      updated: s.updated,
+      row: {
+        id: s.id,
+        title: s.title.trim() === "" ? "(untitled)" : s.title,
+        description: `${formatUpdated(s.updated)} · ${projectLabel(s.directory)}`,
+        help: s.directory,
+        updated: s.updated,
+        directory: s.directory,
+      },
+    }))
+    .sort(
+      (a, b) =>
+        b.updated - a.updated ||
+        a.row.title.localeCompare(b.row.title) ||
+        (a.row.id < b.row.id ? -1 : a.row.id > b.row.id ? 1 : 0),
+    )
+    .map((x) => x.row)
+}
+
+export function isEmptyReport(report: SyncReport): boolean {
+  return (
+    report.pushed.length + report.pulled.length + report.skipped.length + report.errors.length === 0
+  )
+}
+
+/**
+ * File-mode toggle cycle: undefined (the central repo's configured default)
+ * -> "session" -> "directory" -> undefined.
+ */
+export function nextFileMode(current: FileMode | undefined): FileMode | undefined {
+  if (current === undefined) return "session"
+  if (current === "session") return "directory"
+  return undefined
+}
+
+export function fileModeLabel(mode: FileMode | undefined): string {
+  return mode === undefined ? "repo default" : mode
+}
+
+export function fileModeDescription(mode: FileMode | undefined): string {
+  return (
+    `Push now collects files: ${fileModeLabel(mode)}` +
+    (mode === undefined ? " (the central repo's configured default)" : "") +
+    "."
+  )
+}
+
+export function parseCommandInput(input?: string): "init" | "sync" {
+  return (input ?? "").trim().toLowerCase() === "init" ? "init" : "sync"
+}
+
+/** Build the init RPC input: trim fields, omit empty ones, send sanitize only when true. */
+export function buildInitInput(repoUrl: string, repoDir: string, sanitize: boolean): InitInput {
+  const url = repoUrl.trim()
+  const dir = repoDir.trim()
+  return {
+    ...(url !== "" ? { repoUrl: url } : {}),
+    ...(dir !== "" ? { repoDir: dir } : {}),
+    ...(sanitize ? { sanitize: true } : {}),
+  }
+}
+
+export type ToastDetail = { title: string; message: string }
+
+const MAX_DETAILS = 3
+const MAX_DETAIL_TEXT = 80
+const MAX_INLINE_DETAILS = 20
+const MAX_INLINE_DETAIL_TEXT = 240
+
+function detailLines(items: { id: string; text: string }[], label: string): string[] {
+  const lines = items
+    .slice(0, MAX_DETAILS)
+    .map((x) => `${label} ${shortId(x.id)}: ${truncate(x.text, MAX_DETAIL_TEXT)}`)
+  if (items.length > MAX_DETAILS) lines.push(`…and ${items.length - MAX_DETAILS} more ${label}`)
+  return lines
+}
+
+/**
+ * SyncReport -> inline result + toast text. Global constraint: skipped/errors
+ * are never silently lost (counts plus inline detail lines; toast keeps the
+ * first few details on one line). For a selected Pull with an empty report,
+ * an info message explains that nothing incoming matched the selection.
+ */
+export function describeSyncReport(
+  kind: "Push" | "Pull",
+  report: SyncReport,
+  options?: { selectedOnly?: boolean },
+): ReportOutcome {
+  if (kind === "Pull" && options?.selectedOnly === true && isEmptyReport(report)) {
+    const message =
+      "No incoming updates matched the selected conversation (it may not be in the central repo yet)."
+    return {
+      tone: "info",
+      title: "Pull complete",
+      lines: [message],
+      toastTone: "info",
+      toastTitle: "opencode-sync",
+      toastMessage: message,
+    }
+  }
+
+  const counts =
+    `${report.pushed.length} pushed, ${report.pulled.length} pulled, ` +
+    `${report.skipped.length} skipped, ${report.errors.length} errors`
+  const toastDetails = [
+    ...detailLines(
+      report.skipped.map((s) => ({ id: s.id, text: s.reason })),
+      "skipped",
+    ),
+    ...detailLines(
+      report.errors.map((e) => ({ id: e.id, text: e.error })),
+      "error",
+    ),
+  ]
+  const inlineDetails = [
+    ...report.skipped.map(
+      (s) => `Skipped ${shortId(s.id)}: ${truncate(s.reason, MAX_INLINE_DETAIL_TEXT)}`,
+    ),
+    ...report.errors.map(
+      (e) => `Error ${shortId(e.id)}: ${truncate(e.error, MAX_INLINE_DETAIL_TEXT)}`,
+    ),
+  ]
+  const shownInline = inlineDetails.slice(0, MAX_INLINE_DETAILS)
+  if (inlineDetails.length > MAX_INLINE_DETAILS) {
+    shownInline.push(`…and ${inlineDetails.length - MAX_INLINE_DETAILS} more skipped/error item(s)`)
+  }
+
+  const tone: ResultTone =
+    report.errors.length > 0 ? "error" : report.skipped.length > 0 ? "warning" : "success"
+  const title = `${kind} complete`
+  return {
+    tone,
+    title,
+    lines: [counts, ...shownInline],
+    toastTone: tone,
+    toastTitle: title,
+    toastMessage: [counts, ...toastDetails].join("; "),
+  }
+}
+
+/**
+ * Unmapped-project skips, deduped by project key. The server enriches the
+ * engine's bare `unmapped-project` reason to `unmapped-project:<projectKey>`
+ * (manifest lookup) so the UI can offer mapProject without asking the user
+ * for an opaque key. A bare reason (key unknown) is kept without a key.
+ */
+export function unmappedSkips(report: SyncReport): UnmappedSkip[] {
+  const out: UnmappedSkip[] = []
+  const seen = new Set<string>()
+  for (const s of report.skipped) {
+    if (s.reason !== "unmapped-project" && !s.reason.startsWith("unmapped-project:")) continue
+    const rawKey = s.reason.startsWith("unmapped-project:")
+      ? s.reason.slice("unmapped-project:".length)
+      : ""
+    const projectKey = rawKey === "" ? undefined : rawKey
+    // Dedup the same (id, projectKey) pair only; several conversations can
+    // share one project key and all of them stay in that project's group.
+    const dedupKey = `${projectKey ?? ""}|${s.id}`
+    if (seen.has(dedupKey)) continue
+    seen.add(dedupKey)
+    out.push({ id: s.id, projectKey })
+  }
+  return out
+}
+
+/** Group unmapped skips by project key (insertion order preserved). */
+export function groupUnmapped(skips: readonly UnmappedSkip[]): UnmappedGroups {
+  const keyless: string[] = []
+  const keylessSeen = new Set<string>()
+  const projects: UnmappedProject[] = []
+  const byKey = new Map<string, UnmappedProject>()
+
+  for (const skip of skips) {
+    if (skip.projectKey === undefined) {
+      if (!keylessSeen.has(skip.id)) {
+        keylessSeen.add(skip.id)
+        keyless.push(skip.id)
+      }
+      continue
+    }
+    let project = byKey.get(skip.projectKey)
+    if (project === undefined) {
+      project = { projectKey: skip.projectKey, ids: [] }
+      byKey.set(skip.projectKey, project)
+      projects.push(project)
+    }
+    if (!project.ids.includes(skip.id)) project.ids.push(skip.id)
+  }
+
+  return { keyless, projects }
+}
+
+/** Merge two project lists, deduping by projectKey and id and preserving order. */
+export function mergeUnmappedProjects(
+  first: readonly UnmappedProject[],
+  second: readonly UnmappedProject[],
+): UnmappedProject[] {
+  const out: UnmappedProject[] = []
+  const byKey = new Map<string, UnmappedProject>()
+  for (const source of [first, second]) {
+    for (const item of source) {
+      let target = byKey.get(item.projectKey)
+      if (target === undefined) {
+        target = { projectKey: item.projectKey, ids: [] }
+        byKey.set(item.projectKey, target)
+        out.push(target)
+      }
+      for (const id of item.ids) {
+        if (!target.ids.includes(id)) target.ids.push(id)
+      }
+    }
+  }
+  return out
+}
+
+/** Inline warning line for skips whose project key is unknown (cannot mapProject). */
+export function keylessUnmappedLine(ids: readonly string[]): string {
+  const shown = ids
+    .slice(0, 3)
+    .map(shortId)
+    .join(", ")
+  const more = ids.length > 3 ? `, +${ids.length - 3} more` : ""
+  return (
+    `Unknown project key for ${ids.length} skipped conversation(s) (${shown}${more}); ` +
+    "add the mapping to sync.config.json (projects) manually, then Pull again."
+  )
+}
+
+/** Inline prompt line listing projects that still need a local folder mapping. */
+export function unmappedPromptLine(projects: readonly UnmappedProject[]): string {
+  return (
+    `Project mapping needed: ${projects.map((p) => p.projectKey).join(", ")} — ` +
+    "enter local folder(s) below, then click Map & retry Pull."
+  )
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() !== "" ? value.trim() : undefined
+}
+
+/**
+ * GUI `Server.RpcAsync` returns the RPC endpoint's HTTP body (`{ output }`)
+ * as `res.json`; accept a bare output too so both shapes stay harmless.
+ */
+export function extractRpcOutput<T>(json: unknown): T | undefined {
+  if (json === null || json === undefined) return undefined
+  if (typeof json === "object" && "output" in json) {
+    return (json as { output?: T | null }).output ?? undefined
+  }
+  return json as T
+}
+
+/**
+ * Human-readable message from a failed `Server.RpcAsync` response:
+ * server `RpcError` (`data.message` / `message`), then transport `error`,
+ * then a compact single-line `text` fallback.
+ */
+export function rpcErrorMessage(res: ServerResponseLike): string {
+  const json = res.json
+  if (json !== null && typeof json === "object") {
+    const obj = json as Record<string, unknown>
+    const data = obj.data
+    if (data !== null && typeof data === "object") {
+      const fromData = nonEmptyString((data as Record<string, unknown>).message)
+      if (fromData !== undefined) return fromData
+    }
+    const fromMessage = nonEmptyString(obj.message)
+    if (fromMessage !== undefined) return fromMessage
+    const fromError = nonEmptyString(obj.error)
+    if (fromError !== undefined) return fromError
+  }
+  const transportError = nonEmptyString(res.error)
+  if (transportError !== undefined) return transportError
+  const text = nonEmptyString(res.text)
+  if (text !== undefined) return truncate(text.replace(/\s+/g, " "), 300)
+  return res.status > 0
+    ? `Request failed (HTTP ${res.status})`
+    : "Could not reach the OpenCode server."
+}
+
+/** Decode a `Server.RpcAsync` response into the controller's typed result. */
+export function decodeRpcResponse<T>(res: ServerResponseLike): RpcResult<T> {
+  if (res.ok) {
+    const value = extractRpcOutput<T>(res.json)
+    if (value === undefined || value === null) {
+      return { ok: false, error: "The server returned an empty response." }
+    }
+    return { ok: true, value }
+  }
+  return { ok: false, error: rpcErrorMessage(res) }
+}

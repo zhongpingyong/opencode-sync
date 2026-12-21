@@ -1,0 +1,551 @@
+import { test, expect, describe } from "bun:test"
+import {
+  buildInitInput,
+  buildSessionRows,
+  decodeRpcResponse,
+  describeSyncReport,
+  extractRpcOutput,
+  fileModeDescription,
+  fileModeLabel,
+  formatUpdated,
+  groupUnmapped,
+  isEmptyReport,
+  keylessUnmappedLine,
+  mergeUnmappedProjects,
+  nextFileMode,
+  parseCommandInput,
+  projectLabel,
+  rpcErrorMessage,
+  shortId,
+  truncate,
+  unmappedPromptLine,
+  unmappedSkips,
+} from "../../gui/logic"
+import type { SessionInfo, SyncReport as GuiSyncReport } from "../../gui/logic"
+
+/**
+ * Headless unit tests for the pure helpers behind the Desktop GUI shell.
+ * No Desktop/rune runtime is loaded: gui/logic.ts has no imports, and the
+ * GUI folder stays self-contained for the host plugin loader.
+ */
+
+function sess(over: Partial<SessionInfo> & { id: string }): SessionInfo {
+  return {
+    title: `Title ${over.id}`,
+    updated: 1000,
+    created: 500,
+    projectId: "proj_a",
+    directory: "/proj/alpha",
+    ...over,
+  }
+}
+
+function report(over: Partial<GuiSyncReport> = {}): GuiSyncReport {
+  return { pushed: [], pulled: [], skipped: [], errors: [], ...over }
+}
+
+describe("formatUpdated", () => {
+  test("epoch ms -> YYYY-MM-DD HH:mm in local time, zero-padded", () => {
+    expect(formatUpdated(new Date(2024, 0, 5, 9, 7).getTime())).toBe("2024-01-05 09:07")
+    expect(formatUpdated(new Date(2024, 11, 31, 23, 59).getTime())).toBe("2024-12-31 23:59")
+    expect(formatUpdated(new Date(2025, 8, 1, 0, 0).getTime())).toBe("2025-09-01 00:00")
+  })
+})
+
+describe("projectLabel", () => {
+  test("posix and windows last components", () => {
+    expect(projectLabel("/a/b/proj")).toBe("proj")
+    expect(projectLabel("C:\\Users\\x\\proj")).toBe("proj")
+    expect(projectLabel("C:/x\\proj")).toBe("proj")
+    expect(projectLabel("proj")).toBe("proj")
+  })
+  test("tolerates trailing separators", () => {
+    expect(projectLabel("/a/b/proj/")).toBe("proj")
+    expect(projectLabel("C:\\x\\proj\\")).toBe("proj")
+    expect(projectLabel("/a/b/proj///")).toBe("proj")
+  })
+  test("degenerate inputs fall back to the original directory", () => {
+    expect(projectLabel("")).toBe("")
+    expect(projectLabel("/")).toBe("/")
+    expect(projectLabel("///")).toBe("///")
+    expect(projectLabel("\\")).toBe("\\")
+  })
+})
+
+describe("shortId / truncate", () => {
+  test("shortId keeps ids up to 20 chars and shortens longer ones to 17 + ellipsis", () => {
+    expect(shortId("ses_1")).toBe("ses_1")
+    expect(shortId("a".repeat(20))).toBe("a".repeat(20))
+    expect(shortId("a".repeat(21))).toBe(`${"a".repeat(17)}…`)
+    expect(shortId("a".repeat(17) + "…")).toBe("a".repeat(17) + "…")
+  })
+  test("truncate keeps at most max characters", () => {
+    expect(truncate("abc", 0)).toBe("")
+    expect(truncate("abc", -5)).toBe("")
+    expect(truncate("abc", 3)).toBe("abc")
+    expect(truncate("abcd", 3)).toBe("ab…")
+    expect(truncate("x".repeat(200), 80)).toHaveLength(80)
+  })
+})
+
+describe("buildSessionRows", () => {
+  test("newest first; title/description/help fields", () => {
+    const rows = buildSessionRows([
+      sess({ id: "ses_old", updated: 1000, title: "Alpha", directory: "/proj/alpha" }),
+      sess({ id: "ses_new", updated: 3000, title: "Beta", directory: "C:\\work\\beta" }),
+      sess({ id: "ses_mid", updated: 2000, title: "Gamma", directory: "/proj/gamma/" }),
+    ])
+    expect(rows.map((r) => r.id)).toEqual(["ses_new", "ses_mid", "ses_old"])
+    expect(rows[0]).toEqual({
+      id: "ses_new",
+      title: "Beta",
+      description: `${formatUpdated(3000)} · beta`,
+      help: "C:\\work\\beta",
+      updated: 3000,
+      directory: "C:\\work\\beta",
+    })
+    expect(rows[1].description).toContain("· gamma")
+  })
+  test("blank or whitespace-only titles become (untitled)", () => {
+    const rows = buildSessionRows([
+      sess({ id: "a", title: "", updated: 2 }),
+      sess({ id: "b", title: "   ", updated: 1 }),
+    ])
+    expect(rows.map((r) => r.title)).toEqual(["(untitled)", "(untitled)"])
+  })
+  test("updated tie -> title localeCompare, then id", () => {
+    const same = buildSessionRows([
+      sess({ id: "z", updated: 5, title: "beta" }),
+      sess({ id: "a", updated: 5, title: "alpha" }),
+    ])
+    expect(same.map((r) => r.id)).toEqual(["a", "z"])
+    const sameTitle = buildSessionRows([
+      sess({ id: "b", updated: 5, title: "same" }),
+      sess({ id: "a", updated: 5, title: "same" }),
+    ])
+    expect(sameTitle.map((r) => r.id)).toEqual(["a", "b"])
+  })
+  test("empty input -> empty list", () => {
+    expect(buildSessionRows([])).toEqual([])
+  })
+})
+
+describe("isEmptyReport", () => {
+  test("true only when every bucket is empty", () => {
+    expect(isEmptyReport(report())).toBe(true)
+    expect(isEmptyReport(report({ pushed: ["a"] }))).toBe(false)
+    expect(isEmptyReport(report({ pulled: ["a"] }))).toBe(false)
+    expect(isEmptyReport(report({ skipped: [{ id: "a", reason: "r" }] }))).toBe(false)
+    expect(isEmptyReport(report({ errors: [{ id: "a", error: "e" }] }))).toBe(false)
+  })
+})
+
+describe("file mode cycle", () => {
+  test("undefined -> session -> directory -> undefined", () => {
+    const first = nextFileMode(undefined)
+    expect(first).toBe("session")
+    const second = nextFileMode(first)
+    expect(second).toBe("directory")
+    expect(nextFileMode(second)).toBeUndefined()
+  })
+  test("labels and descriptions", () => {
+    expect(fileModeLabel(undefined)).toBe("repo default")
+    expect(fileModeLabel("session")).toBe("session")
+    expect(fileModeLabel("directory")).toBe("directory")
+    expect(fileModeDescription(undefined)).toContain("repo default")
+    expect(fileModeDescription(undefined)).toContain("Push now collects files: repo default")
+    expect(fileModeDescription(undefined)).toContain("configured default")
+    expect(fileModeDescription("session")).toBe("Push now collects files: session.")
+    expect(fileModeDescription("directory")).toBe("Push now collects files: directory.")
+  })
+})
+
+describe("parseCommandInput", () => {
+  test("only a trimmed, case-insensitive 'init' opens the init form", () => {
+    expect(parseCommandInput(undefined)).toBe("sync")
+    expect(parseCommandInput("")).toBe("sync")
+    expect(parseCommandInput("   ")).toBe("sync")
+    expect(parseCommandInput("init")).toBe("init")
+    expect(parseCommandInput("  INIT  ")).toBe("init")
+    expect(parseCommandInput("Init")).toBe("init")
+    expect(parseCommandInput("init now")).toBe("sync")
+    expect(parseCommandInput("status")).toBe("sync")
+  })
+})
+
+describe("buildInitInput", () => {
+  test("trims fields and omits empty ones", () => {
+    expect(buildInitInput("  https://github.com/me/repo.git ", " /tmp/sync ", true)).toEqual({
+      repoUrl: "https://github.com/me/repo.git",
+      repoDir: "/tmp/sync",
+      sanitize: true,
+    })
+  })
+  test("sanitize is sent only when true", () => {
+    expect(buildInitInput("", "", false)).toEqual({})
+    expect(buildInitInput("   ", "  ", false)).toEqual({})
+    expect(buildInitInput("  ", "", true)).toEqual({ sanitize: true })
+    expect(buildInitInput("git@github.com:me/r.git", "", false)).toEqual({
+      repoUrl: "git@github.com:me/r.git",
+    })
+  })
+})
+
+describe("describeSyncReport", () => {
+  test("clean push -> success tone with zero counts", () => {
+    const out = describeSyncReport("Push", report())
+    expect(out.tone).toBe("success")
+    expect(out.toastTone).toBe("success")
+    expect(out.title).toBe("Push complete")
+    expect(out.lines).toEqual(["0 pushed, 0 pulled, 0 skipped, 0 errors"])
+    expect(out.toastMessage).toBe("0 pushed, 0 pulled, 0 skipped, 0 errors")
+  })
+  test("clean pull keeps the plain success even when selectedOnly and empty", () => {
+    const out = describeSyncReport("Pull", report({ pulled: ["a"] }), { selectedOnly: true })
+    expect(out.tone).toBe("success")
+    expect(out.title).toBe("Pull complete")
+    expect(out.lines[0]).toBe("0 pushed, 1 pulled, 0 skipped, 0 errors")
+  })
+  test("selected-only pull with an empty report explains nothing matched", () => {
+    const out = describeSyncReport("Pull", report(), { selectedOnly: true })
+    expect(out.tone).toBe("info")
+    expect(out.toastTone).toBe("info")
+    expect(out.toastTitle).toBe("opencode-sync")
+    expect(out.title).toBe("Pull complete")
+    expect(out.lines).toEqual([
+      "No incoming updates matched the selected conversation (it may not be in the central repo yet).",
+    ])
+    expect(out.toastMessage).toBe(out.lines[0])
+  })
+  test("skipped items -> warning tone with counts and inline/toast details", () => {
+    const out = describeSyncReport(
+      "Pull",
+      report({ pulled: ["a"], skipped: [{ id: "ses_1", reason: "unmapped-project:p1" }] }),
+      { selectedOnly: true },
+    )
+    expect(out.tone).toBe("warning")
+    expect(out.toastTone).toBe("warning")
+    expect(out.lines).toEqual([
+      "0 pushed, 1 pulled, 1 skipped, 0 errors",
+      "Skipped ses_1: unmapped-project:p1",
+    ])
+    expect(out.toastMessage).toBe(
+      "0 pushed, 1 pulled, 1 skipped, 0 errors; skipped ses_1: unmapped-project:p1",
+    )
+  })
+  test("errors win the tone over skipped and appear in inline lines and toast", () => {
+    const out = describeSyncReport(
+      "Push",
+      report({
+        pushed: ["a"],
+        skipped: [{ id: "s1", reason: "no-messages" }],
+        errors: [{ id: "e1", error: "network down" }],
+      }),
+    )
+    expect(out.tone).toBe("error")
+    expect(out.toastTone).toBe("error")
+    expect(out.lines).toEqual([
+      "1 pushed, 0 pulled, 1 skipped, 1 errors",
+      "Skipped s1: no-messages",
+      "Error e1: network down",
+    ])
+    expect(out.toastMessage).toBe(
+      "1 pushed, 0 pulled, 1 skipped, 1 errors; skipped s1: no-messages; error e1: network down",
+    )
+  })
+  test("errors only -> error tone", () => {
+    const out = describeSyncReport("Push", report({ errors: [{ id: "e1", error: "boom" }] }))
+    expect(out.tone).toBe("error")
+    expect(out.lines[1]).toBe("Error e1: boom")
+  })
+  test("toast keeps at most 3 details per bucket, then a 'more' line", () => {
+    const skipped = [1, 2, 3, 4, 5].map((n) => ({ id: `s${n}`, reason: "r" }))
+    const errors = [1, 2, 3, 4].map((n) => ({ id: `e${n}`, error: "x" }))
+    const out = describeSyncReport("Push", report({ skipped, errors }))
+    expect(out.toastMessage).toBe(
+      [
+        "0 pushed, 0 pulled, 5 skipped, 4 errors",
+        "skipped s1: r",
+        "skipped s2: r",
+        "skipped s3: r",
+        "…and 2 more skipped",
+        "error e1: x",
+        "error e2: x",
+        "error e3: x",
+        "…and 1 more error",
+      ].join("; "),
+    )
+  })
+  test("toast detail text is truncated to 80 chars, inline detail text to 240", () => {
+    const long = "x".repeat(300)
+    const out = describeSyncReport("Push", report({ errors: [{ id: "e1", error: long }] }))
+    expect(out.toastMessage.endsWith(`error e1: ${"x".repeat(79)}…`)).toBe(true)
+    expect(out.lines[1]).toBe(`Error e1: ${"x".repeat(239)}…`)
+  })
+  test("inline details over 20 items get a summary tail line", () => {
+    const skipped = Array.from({ length: 22 }, (_, i) => ({
+      id: `s${String(i).padStart(2, "0")}`,
+      reason: "r",
+    }))
+    const out = describeSyncReport("Push", report({ skipped }))
+    expect(out.lines).toHaveLength(22) // counts + 20 details + tail
+    expect(out.lines[out.lines.length - 1]).toBe("…and 2 more skipped/error item(s)")
+  })
+})
+
+describe("unmappedSkips", () => {
+  test("keeps only unmapped-project reasons and parses the project key", () => {
+    const skips = unmappedSkips(
+      report({
+        skipped: [
+          { id: "a", reason: "unmapped-project:p1" },
+          { id: "b", reason: "no-messages" },
+          { id: "c", reason: "unmapped-project" },
+          { id: "d", reason: "unmapped-project:" },
+          { id: "e", reason: "unmapped-project:p:with:colons" },
+        ],
+      }),
+    )
+    expect(skips).toEqual([
+      { id: "a", projectKey: "p1" },
+      { id: "c", projectKey: undefined },
+      { id: "d", projectKey: undefined },
+      { id: "e", projectKey: "p:with:colons" },
+    ])
+  })
+  test("dedups the same (id, projectKey) pair but keeps multiple ids per project", () => {
+    const skips = unmappedSkips(
+      report({
+        skipped: [
+          { id: "a", reason: "unmapped-project:p1" },
+          { id: "a", reason: "unmapped-project:p1" },
+          { id: "b", reason: "unmapped-project:p1" },
+          { id: "a", reason: "unmapped-project:p2" },
+          { id: "a", reason: "unmapped-project" },
+          { id: "a", reason: "unmapped-project" },
+        ],
+      }),
+    )
+    expect(skips).toEqual([
+      { id: "a", projectKey: "p1" },
+      { id: "b", projectKey: "p1" },
+      { id: "a", projectKey: "p2" },
+      { id: "a", projectKey: undefined },
+    ])
+  })
+})
+
+describe("groupUnmapped", () => {
+  test("groups keyed skips by project (insertion order) and dedups ids", () => {
+    const groups = groupUnmapped([
+      { id: "a", projectKey: "p1" },
+      { id: "b", projectKey: "p2" },
+      { id: "c", projectKey: "p1" },
+      { id: "a", projectKey: "p1" },
+      { id: "k1", projectKey: undefined },
+      { id: "k2", projectKey: undefined },
+      { id: "k1", projectKey: undefined },
+    ])
+    expect(groups.keyless).toEqual(["k1", "k2"])
+    expect(groups.projects).toEqual([
+      { projectKey: "p1", ids: ["a", "c"] },
+      { projectKey: "p2", ids: ["b"] },
+    ])
+  })
+  test("keyless skips use per-id dedup, not projectKey-style (id, key) dedup", () => {
+    // Same id with two different project keys, then a keyless occurrence:
+    // the keyless bucket has its own seen set.
+    const groups = groupUnmapped([
+      { id: "a", projectKey: "p1" },
+      { id: "a", projectKey: "p2" },
+      { id: "a", projectKey: undefined },
+      { id: "a", projectKey: undefined },
+    ])
+    expect(groups.keyless).toEqual(["a"])
+    expect(groups.projects).toEqual([
+      { projectKey: "p1", ids: ["a"] },
+      { projectKey: "p2", ids: ["a"] },
+    ])
+  })
+  test("empty input -> empty groups", () => {
+    expect(groupUnmapped([])).toEqual({ keyless: [], projects: [] })
+  })
+})
+
+describe("mergeUnmappedProjects", () => {
+  test("merges by projectKey preserving order and deduping ids", () => {
+    const merged = mergeUnmappedProjects(
+      [
+        { projectKey: "p1", ids: ["a", "b"] },
+        { projectKey: "p2", ids: ["c"] },
+      ],
+      [
+        { projectKey: "p2", ids: ["c", "d"] },
+        { projectKey: "p3", ids: ["e"] },
+        { projectKey: "p1", ids: ["a", "f"] },
+      ],
+    )
+    expect(merged).toEqual([
+      { projectKey: "p1", ids: ["a", "b", "f"] },
+      { projectKey: "p2", ids: ["c", "d"] },
+      { projectKey: "p3", ids: ["e"] },
+    ])
+  })
+  test("does not alias the inputs and handles empty lists", () => {
+    const first = [{ projectKey: "p1", ids: ["a"] }]
+    const merged = mergeUnmappedProjects(first, [])
+    expect(merged).toEqual(first)
+    merged[0].ids.push("b")
+    expect(first[0].ids).toEqual(["a"])
+    expect(mergeUnmappedProjects([], [])).toEqual([])
+  })
+})
+
+describe("unmapped prompt lines", () => {
+  test("keylessUnmappedLine lists the first three short ids and a remainder count", () => {
+    expect(keylessUnmappedLine(["ses_1"])).toBe(
+      "Unknown project key for 1 skipped conversation(s) (ses_1); " +
+        "add the mapping to sync.config.json (projects) manually, then Pull again.",
+    )
+    const longId = "ses_" + "z".repeat(40)
+    expect(keylessUnmappedLine([longId])).toContain(`(${shortId(longId)})`)
+    const many = ["a", "b", "c", "d", "e"]
+    expect(keylessUnmappedLine(many)).toContain("(a, b, c, +2 more)")
+    expect(keylessUnmappedLine(many)).toContain("for 5 skipped conversation(s)")
+  })
+  test("unmappedPromptLine names every project key", () => {
+    expect(
+      unmappedPromptLine([
+        { projectKey: "p1", ids: ["a"] },
+        { projectKey: "p2", ids: ["b", "c"] },
+      ]),
+    ).toBe(
+      "Project mapping needed: p1, p2 — enter local folder(s) below, then click Map & retry Pull.",
+    )
+  })
+})
+
+describe("extractRpcOutput", () => {
+  test("unwraps the { output } RPC HTTP body", () => {
+    expect(extractRpcOutput({ output: { configured: true } })).toEqual({ configured: true })
+  })
+  test("accepts a bare output object", () => {
+    expect(extractRpcOutput({ configured: false })).toEqual({ configured: false })
+    expect(extractRpcOutput(false)).toBe(false)
+  })
+  test("null / undefined / null output -> undefined", () => {
+    expect(extractRpcOutput(null)).toBeUndefined()
+    expect(extractRpcOutput(undefined)).toBeUndefined()
+    expect(extractRpcOutput({ output: null })).toBeUndefined()
+    expect(extractRpcOutput({ output: undefined })).toBeUndefined()
+  })
+})
+
+describe("rpcErrorMessage", () => {
+  test("server RpcError: prefers data.message", () => {
+    expect(
+      rpcErrorMessage({
+        ok: false,
+        status: 400,
+        json: {
+          _tag: "RpcError",
+          type: "sync_error",
+          message: "outer message",
+          data: { message: "inner detail" },
+        },
+        text: "",
+      }),
+    ).toBe("inner detail")
+  })
+  test("falls back through json.message, json.error, transport error", () => {
+    expect(
+      rpcErrorMessage({ ok: false, status: 400, json: { message: "bad input" }, text: "" }),
+    ).toBe("bad input")
+    expect(
+      rpcErrorMessage({ ok: false, status: 400, json: { error: "json error" }, text: "" }),
+    ).toBe("json error")
+    expect(
+      rpcErrorMessage({
+        ok: false,
+        status: 400,
+        json: { data: { message: "   " }, message: "  " },
+        error: "fetch failed",
+        text: "raw body",
+      }),
+    ).toBe("fetch failed")
+  })
+  test("text fallback collapses whitespace and truncates to 300 chars", () => {
+    expect(
+      rpcErrorMessage({ ok: false, status: 500, json: "not-an-object", text: "  line1\n\n  line2\t" }),
+    ).toBe("line1 line2")
+    const msg = rpcErrorMessage({ ok: false, status: 500, text: "x".repeat(400) })
+    expect(msg).toHaveLength(300)
+    expect(msg.endsWith("…")).toBe(true)
+  })
+  test("status / unreachable fallbacks when nothing else is available", () => {
+    expect(rpcErrorMessage({ ok: false, status: 503, text: "  " })).toBe(
+      "Request failed (HTTP 503)",
+    )
+    expect(rpcErrorMessage({ ok: false, status: 0, text: "" })).toBe(
+      "Could not reach the OpenCode server.",
+    )
+    expect(
+      rpcErrorMessage({ ok: false, status: 0, json: { data: { message: "" } }, error: "  " }),
+    ).toBe("Could not reach the OpenCode server.")
+  })
+})
+
+describe("decodeRpcResponse", () => {
+  test("ok + { output } body -> typed value", () => {
+    const res = decodeRpcResponse<{ configured: boolean; repoDir: string }>({
+      ok: true,
+      status: 200,
+      json: { output: { configured: true, repoDir: "C:\\repo" } },
+      text: "",
+    })
+    expect(res).toEqual({ ok: true, value: { configured: true, repoDir: "C:\\repo" } })
+  })
+  test("ok + bare body -> typed value", () => {
+    expect(
+      decodeRpcResponse<{ sessions: [] }>({
+        ok: true,
+        status: 200,
+        json: { sessions: [] },
+        text: "",
+      }),
+    ).toEqual({ ok: true, value: { sessions: [] } })
+  })
+  test("ok but empty body -> ok:false with empty-response error", () => {
+    for (const json of [undefined, null, { output: null }]) {
+      expect(decodeRpcResponse({ ok: true, status: 200, json, text: "" })).toEqual({
+        ok: false,
+        error: "The server returned an empty response.",
+      })
+    }
+  })
+  test("failed response surfaces the server message", () => {
+    expect(
+      decodeRpcResponse({
+        ok: false,
+        status: 400,
+        json: {
+          _tag: "RpcError",
+          type: "sync_error",
+          message: "repository not configured",
+          data: { message: "repository not configured" },
+        },
+        text: "",
+      }),
+    ).toEqual({ ok: false, error: "repository not configured" })
+  })
+  test("transport failure surfaces the error/text", () => {
+    expect(decodeRpcResponse({ ok: false, status: 0, text: "", error: "ECONNREFUSED" })).toEqual({
+      ok: false,
+      error: "ECONNREFUSED",
+    })
+    expect(decodeRpcResponse({ ok: false, status: 502, text: "<html>bad gateway</html>" })).toEqual({
+      ok: false,
+      error: "<html>bad gateway</html>",
+    })
+  })
+})
