@@ -92,6 +92,13 @@ export type ServerResponseLike = {
 
 export type RpcResult<T> = { ok: true; value: T } | { ok: false; error: string }
 
+/**
+ * Injected translator so this module stays pure: `init.ts` passes the host
+ * `I18n.T`, tests pass a catalog-backed function. Keys resolve against
+ * `gui/locales/<id>.json`; `{{name}}` placeholders come from `args`.
+ */
+export type Translate = (key: string, args?: Record<string, string | number>) => string
+
 const pad = (n: number): string => String(n).padStart(2, "0")
 
 /** Epoch ms -> "YYYY-MM-DD HH:mm" in local time; no locale/ICU dependence. */
@@ -123,13 +130,13 @@ export function truncate(text: string, max: number): string {
  * Rows for the multi-select conversation list: title + updated + project
  * label, newest first (display title, updated timestamp, then id).
  */
-export function buildSessionRows(sessions: readonly SessionInfo[]): SessionRow[] {
+export function buildSessionRows(sessions: readonly SessionInfo[], t: Translate): SessionRow[] {
   return sessions
     .map((s) => ({
       updated: s.updated,
       row: {
         id: s.id,
-        title: s.title.trim() === "" ? "(untitled)" : s.title,
+        title: s.title.trim() === "" ? t("session.untitled") : s.title,
         description: `${formatUpdated(s.updated)} · ${projectLabel(s.directory)}`,
         help: s.directory,
         updated: s.updated,
@@ -161,16 +168,15 @@ export function nextFileMode(current: FileMode | undefined): FileMode | undefine
   return undefined
 }
 
-export function fileModeLabel(mode: FileMode | undefined): string {
-  return mode === undefined ? "repo default" : mode
+export function fileModeLabel(mode: FileMode | undefined, t: Translate): string {
+  return mode === undefined ? t("fileMode.default") : mode
 }
 
-export function fileModeDescription(mode: FileMode | undefined): string {
-  return (
-    `Push now collects files: ${fileModeLabel(mode)}` +
-    (mode === undefined ? " (the central repo's configured default)" : "") +
-    "."
-  )
+export function fileModeDescription(mode: FileMode | undefined, t: Translate): string {
+  const label = fileModeLabel(mode, t)
+  return mode === undefined
+    ? t("fileMode.descDefault", { mode: label })
+    : t("fileMode.desc", { mode: label })
 }
 
 export function parseCommandInput(input?: string): "init" | "sync" {
@@ -195,11 +201,22 @@ const MAX_DETAIL_TEXT = 80
 const MAX_INLINE_DETAILS = 20
 const MAX_INLINE_DETAIL_TEXT = 240
 
-function detailLines(items: { id: string; text: string }[], label: string): string[] {
-  const lines = items
-    .slice(0, MAX_DETAILS)
-    .map((x) => `${label} ${shortId(x.id)}: ${truncate(x.text, MAX_DETAIL_TEXT)}`)
-  if (items.length > MAX_DETAILS) lines.push(`…and ${items.length - MAX_DETAILS} more ${label}`)
+function detailLines(
+  items: { id: string; text: string }[],
+  kind: "skipped" | "error",
+  t: Translate,
+): string[] {
+  const detailKey = kind === "skipped" ? "report.toastSkipped" : "report.toastError"
+  const moreKey = kind === "skipped" ? "report.moreSkipped" : "report.moreError"
+  const lines = items.slice(0, MAX_DETAILS).map((x) => {
+    const text = truncate(x.text, MAX_DETAIL_TEXT)
+    const args: Record<string, string | number> =
+      kind === "skipped"
+        ? { id: shortId(x.id), reason: text }
+        : { id: shortId(x.id), error: text }
+    return t(detailKey, args)
+  })
+  if (items.length > MAX_DETAILS) lines.push(t(moreKey, { count: items.length - MAX_DETAILS }))
   return lines
 }
 
@@ -212,14 +229,14 @@ function detailLines(items: { id: string; text: string }[], label: string): stri
 export function describeSyncReport(
   kind: "Push" | "Pull",
   report: SyncReport,
+  t: Translate,
   options?: { selectedOnly?: boolean },
 ): ReportOutcome {
   if (kind === "Pull" && options?.selectedOnly === true && isEmptyReport(report)) {
-    const message =
-      "No incoming updates matched the selected conversation (it may not be in the central repo yet)."
+    const message = t("report.selectedEmpty")
     return {
       tone: "info",
-      title: "Pull complete",
+      title: t("report.title.Pull"),
       lines: [message],
       toastTone: "info",
       toastTitle: "opencode-sync",
@@ -227,35 +244,46 @@ export function describeSyncReport(
     }
   }
 
-  const counts =
-    `${report.pushed.length} pushed, ${report.pulled.length} pulled, ` +
-    `${report.skipped.length} skipped, ${report.errors.length} errors`
+  const counts = t("report.counts", {
+    pushed: report.pushed.length,
+    pulled: report.pulled.length,
+    skipped: report.skipped.length,
+    errors: report.errors.length,
+  })
   const toastDetails = [
     ...detailLines(
       report.skipped.map((s) => ({ id: s.id, text: s.reason })),
       "skipped",
+      t,
     ),
     ...detailLines(
       report.errors.map((e) => ({ id: e.id, text: e.error })),
       "error",
+      t,
     ),
   ]
   const inlineDetails = [
-    ...report.skipped.map(
-      (s) => `Skipped ${shortId(s.id)}: ${truncate(s.reason, MAX_INLINE_DETAIL_TEXT)}`,
+    ...report.skipped.map((s) =>
+      t("report.skippedDetail", {
+        id: shortId(s.id),
+        reason: truncate(s.reason, MAX_INLINE_DETAIL_TEXT),
+      }),
     ),
-    ...report.errors.map(
-      (e) => `Error ${shortId(e.id)}: ${truncate(e.error, MAX_INLINE_DETAIL_TEXT)}`,
+    ...report.errors.map((e) =>
+      t("report.errorDetail", {
+        id: shortId(e.id),
+        error: truncate(e.error, MAX_INLINE_DETAIL_TEXT),
+      }),
     ),
   ]
   const shownInline = inlineDetails.slice(0, MAX_INLINE_DETAILS)
   if (inlineDetails.length > MAX_INLINE_DETAILS) {
-    shownInline.push(`…and ${inlineDetails.length - MAX_INLINE_DETAILS} more skipped/error item(s)`)
+    shownInline.push(t("report.moreInline", { count: inlineDetails.length - MAX_INLINE_DETAILS }))
   }
 
   const tone: ResultTone =
     report.errors.length > 0 ? "error" : report.skipped.length > 0 ? "warning" : "success"
-  const title = `${kind} complete`
+  const title = t(kind === "Push" ? "report.title.Push" : "report.title.Pull")
   return {
     tone,
     title,
@@ -342,24 +370,18 @@ export function mergeUnmappedProjects(
 }
 
 /** Inline warning line for skips whose project key is unknown (cannot mapProject). */
-export function keylessUnmappedLine(ids: readonly string[]): string {
+export function keylessUnmappedLine(ids: readonly string[], t: Translate): string {
   const shown = ids
     .slice(0, 3)
     .map(shortId)
     .join(", ")
-  const more = ids.length > 3 ? `, +${ids.length - 3} more` : ""
-  return (
-    `Unknown project key for ${ids.length} skipped conversation(s) (${shown}${more}); ` +
-    "add the mapping to sync.config.json (projects) manually, then Pull again."
-  )
+  const more = ids.length > 3 ? t("unmapped.moreSuffix", { count: ids.length - 3 }) : ""
+  return t("unmapped.keyless", { count: ids.length, ids: `${shown}${more}` })
 }
 
 /** Inline prompt line listing projects that still need a local folder mapping. */
-export function unmappedPromptLine(projects: readonly UnmappedProject[]): string {
-  return (
-    `Project mapping needed: ${projects.map((p) => p.projectKey).join(", ")} — ` +
-    "enter local folder(s) below, then click Map & retry Pull."
-  )
+export function unmappedPromptLine(projects: readonly UnmappedProject[], t: Translate): string {
+  return t("unmapped.prompt", { projects: projects.map((p) => p.projectKey).join(", ") })
 }
 
 function nonEmptyString(value: unknown): string | undefined {
@@ -383,7 +405,7 @@ export function extractRpcOutput<T>(json: unknown): T | undefined {
  * server `RpcError` (`data.message` / `message`), then transport `error`,
  * then a compact single-line `text` fallback.
  */
-export function rpcErrorMessage(res: ServerResponseLike): string {
+export function rpcErrorMessage(res: ServerResponseLike, t: Translate): string {
   const json = res.json
   if (json !== null && typeof json === "object") {
     const obj = json as Record<string, unknown>
@@ -402,18 +424,18 @@ export function rpcErrorMessage(res: ServerResponseLike): string {
   const text = nonEmptyString(res.text)
   if (text !== undefined) return truncate(text.replace(/\s+/g, " "), 300)
   return res.status > 0
-    ? `Request failed (HTTP ${res.status})`
-    : "Could not reach the OpenCode server."
+    ? t("rpc.httpStatus", { status: res.status })
+    : t("rpc.unreachable")
 }
 
 /** Decode a `Server.RpcAsync` response into the controller's typed result. */
-export function decodeRpcResponse<T>(res: ServerResponseLike): RpcResult<T> {
+export function decodeRpcResponse<T>(res: ServerResponseLike, t: Translate): RpcResult<T> {
   if (res.ok) {
     const value = extractRpcOutput<T>(res.json)
     if (value === undefined || value === null) {
-      return { ok: false, error: "The server returned an empty response." }
+      return { ok: false, error: t("rpc.empty") }
     }
     return { ok: true, value }
   }
-  return { ok: false, error: rpcErrorMessage(res) }
+  return { ok: false, error: rpcErrorMessage(res, t) }
 }

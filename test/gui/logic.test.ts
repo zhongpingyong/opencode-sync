@@ -21,7 +21,9 @@ import {
   unmappedPromptLine,
   unmappedSkips,
 } from "../../gui/logic"
-import type { SessionInfo, SyncReport as GuiSyncReport } from "../../gui/logic"
+import type { SessionInfo, SyncReport as GuiSyncReport, Translate } from "../../gui/logic"
+import { readFileSync } from "node:fs"
+import { join } from "node:path"
 
 /**
  * Headless unit tests for the pure helpers behind the Desktop GUI shell.
@@ -43,6 +45,33 @@ function sess(over: Partial<SessionInfo> & { id: string }): SessionInfo {
 function report(over: Partial<GuiSyncReport> = {}): GuiSyncReport {
   return { pushed: [], pulled: [], skipped: [], errors: [], ...over }
 }
+
+/**
+ * Catalog-backed translators mirroring the host I18n contract for en/zh:
+ * flat key lookup, `{{name}}` substitution, and numeric `count` plurals
+ * (`key.one` / `key.other`). Catalogs are the single source of wording.
+ */
+function loadCatalog(name: "en" | "zh"): Record<string, string> {
+  const path = join(import.meta.dir, "../../gui/locales", `${name}.json`)
+  return JSON.parse(readFileSync(path, "utf8")) as Record<string, string>
+}
+
+const enCatalog = loadCatalog("en")
+const zhCatalog = loadCatalog("zh")
+
+function tOf(catalog: Record<string, string>): Translate {
+  return (key, args) => {
+    const plural =
+      typeof args?.count === "number"
+        ? catalog[`${key}.${args.count === 1 ? "one" : "other"}`]
+        : undefined
+    const template = plural ?? catalog[key] ?? key
+    return template.replace(/\{\{(\w+)\}\}/g, (_, name: string) => String(args?.[name] ?? ""))
+  }
+}
+
+const tEn = tOf(enCatalog)
+const tZh = tOf(zhCatalog)
 
 describe("formatUpdated", () => {
   test("epoch ms -> YYYY-MM-DD HH:mm in local time, zero-padded", () => {
@@ -94,7 +123,7 @@ describe("buildSessionRows", () => {
       sess({ id: "ses_old", updated: 1000, title: "Alpha", directory: "/proj/alpha" }),
       sess({ id: "ses_new", updated: 3000, title: "Beta", directory: "C:\\work\\beta" }),
       sess({ id: "ses_mid", updated: 2000, title: "Gamma", directory: "/proj/gamma/" }),
-    ])
+    ], tEn)
     expect(rows.map((r) => r.id)).toEqual(["ses_new", "ses_mid", "ses_old"])
     expect(rows[0]).toEqual({
       id: "ses_new",
@@ -110,23 +139,23 @@ describe("buildSessionRows", () => {
     const rows = buildSessionRows([
       sess({ id: "a", title: "", updated: 2 }),
       sess({ id: "b", title: "   ", updated: 1 }),
-    ])
+    ], tEn)
     expect(rows.map((r) => r.title)).toEqual(["(untitled)", "(untitled)"])
   })
   test("updated tie -> title localeCompare, then id", () => {
     const same = buildSessionRows([
       sess({ id: "z", updated: 5, title: "beta" }),
       sess({ id: "a", updated: 5, title: "alpha" }),
-    ])
+    ], tEn)
     expect(same.map((r) => r.id)).toEqual(["a", "z"])
     const sameTitle = buildSessionRows([
       sess({ id: "b", updated: 5, title: "same" }),
       sess({ id: "a", updated: 5, title: "same" }),
-    ])
+    ], tEn)
     expect(sameTitle.map((r) => r.id)).toEqual(["a", "b"])
   })
   test("empty input -> empty list", () => {
-    expect(buildSessionRows([])).toEqual([])
+    expect(buildSessionRows([], tEn)).toEqual([])
   })
 })
 
@@ -149,14 +178,14 @@ describe("file mode cycle", () => {
     expect(nextFileMode(second)).toBeUndefined()
   })
   test("labels and descriptions", () => {
-    expect(fileModeLabel(undefined)).toBe("repo default")
-    expect(fileModeLabel("session")).toBe("session")
-    expect(fileModeLabel("directory")).toBe("directory")
-    expect(fileModeDescription(undefined)).toContain("repo default")
-    expect(fileModeDescription(undefined)).toContain("Push now collects files: repo default")
-    expect(fileModeDescription(undefined)).toContain("configured default")
-    expect(fileModeDescription("session")).toBe("Push now collects files: session.")
-    expect(fileModeDescription("directory")).toBe("Push now collects files: directory.")
+    expect(fileModeLabel(undefined, tEn)).toBe("repo default")
+    expect(fileModeLabel("session", tEn)).toBe("session")
+    expect(fileModeLabel("directory", tEn)).toBe("directory")
+    expect(fileModeDescription(undefined, tEn)).toContain("repo default")
+    expect(fileModeDescription(undefined, tEn)).toContain("Push now collects files: repo default")
+    expect(fileModeDescription(undefined, tEn)).toContain("configured default")
+    expect(fileModeDescription("session", tEn)).toBe("Push now collects files: session.")
+    expect(fileModeDescription("directory", tEn)).toBe("Push now collects files: directory.")
   })
 })
 
@@ -193,7 +222,7 @@ describe("buildInitInput", () => {
 
 describe("describeSyncReport", () => {
   test("clean push -> success tone with zero counts", () => {
-    const out = describeSyncReport("Push", report())
+    const out = describeSyncReport("Push", report(), tEn)
     expect(out.tone).toBe("success")
     expect(out.toastTone).toBe("success")
     expect(out.title).toBe("Push complete")
@@ -201,13 +230,13 @@ describe("describeSyncReport", () => {
     expect(out.toastMessage).toBe("0 pushed, 0 pulled, 0 skipped, 0 errors")
   })
   test("clean pull keeps the plain success even when selectedOnly and empty", () => {
-    const out = describeSyncReport("Pull", report({ pulled: ["a"] }), { selectedOnly: true })
+    const out = describeSyncReport("Pull", report({ pulled: ["a"] }), tEn, { selectedOnly: true })
     expect(out.tone).toBe("success")
     expect(out.title).toBe("Pull complete")
     expect(out.lines[0]).toBe("0 pushed, 1 pulled, 0 skipped, 0 errors")
   })
   test("selected-only pull with an empty report explains nothing matched", () => {
-    const out = describeSyncReport("Pull", report(), { selectedOnly: true })
+    const out = describeSyncReport("Pull", report(), tEn, { selectedOnly: true })
     expect(out.tone).toBe("info")
     expect(out.toastTone).toBe("info")
     expect(out.toastTitle).toBe("opencode-sync")
@@ -221,7 +250,7 @@ describe("describeSyncReport", () => {
     const out = describeSyncReport(
       "Pull",
       report({ pulled: ["a"], skipped: [{ id: "ses_1", reason: "unmapped-project:p1" }] }),
-      { selectedOnly: true },
+      tEn, { selectedOnly: true },
     )
     expect(out.tone).toBe("warning")
     expect(out.toastTone).toBe("warning")
@@ -240,7 +269,7 @@ describe("describeSyncReport", () => {
         pushed: ["a"],
         skipped: [{ id: "s1", reason: "no-messages" }],
         errors: [{ id: "e1", error: "network down" }],
-      }),
+      }), tEn,
     )
     expect(out.tone).toBe("error")
     expect(out.toastTone).toBe("error")
@@ -254,14 +283,14 @@ describe("describeSyncReport", () => {
     )
   })
   test("errors only -> error tone", () => {
-    const out = describeSyncReport("Push", report({ errors: [{ id: "e1", error: "boom" }] }))
+    const out = describeSyncReport("Push", report({ errors: [{ id: "e1", error: "boom" }] }), tEn)
     expect(out.tone).toBe("error")
     expect(out.lines[1]).toBe("Error e1: boom")
   })
   test("toast keeps at most 3 details per bucket, then a 'more' line", () => {
     const skipped = [1, 2, 3, 4, 5].map((n) => ({ id: `s${n}`, reason: "r" }))
     const errors = [1, 2, 3, 4].map((n) => ({ id: `e${n}`, error: "x" }))
-    const out = describeSyncReport("Push", report({ skipped, errors }))
+    const out = describeSyncReport("Push", report({ skipped, errors }), tEn)
     expect(out.toastMessage).toBe(
       [
         "0 pushed, 0 pulled, 5 skipped, 4 errors",
@@ -278,7 +307,7 @@ describe("describeSyncReport", () => {
   })
   test("toast detail text is truncated to 80 chars, inline detail text to 240", () => {
     const long = "x".repeat(300)
-    const out = describeSyncReport("Push", report({ errors: [{ id: "e1", error: long }] }))
+    const out = describeSyncReport("Push", report({ errors: [{ id: "e1", error: long }] }), tEn)
     expect(out.toastMessage.endsWith(`error e1: ${"x".repeat(79)}…`)).toBe(true)
     expect(out.lines[1]).toBe(`Error e1: ${"x".repeat(239)}…`)
   })
@@ -287,7 +316,7 @@ describe("describeSyncReport", () => {
       id: `s${String(i).padStart(2, "0")}`,
       reason: "r",
     }))
-    const out = describeSyncReport("Push", report({ skipped }))
+    const out = describeSyncReport("Push", report({ skipped }), tEn)
     expect(out.lines).toHaveLength(22) // counts + 20 details + tail
     expect(out.lines[out.lines.length - 1]).toBe("…and 2 more skipped/error item(s)")
   })
@@ -403,22 +432,22 @@ describe("mergeUnmappedProjects", () => {
 
 describe("unmapped prompt lines", () => {
   test("keylessUnmappedLine lists the first three short ids and a remainder count", () => {
-    expect(keylessUnmappedLine(["ses_1"])).toBe(
+    expect(keylessUnmappedLine(["ses_1"], tEn)).toBe(
       "Unknown project key for 1 skipped conversation(s) (ses_1); " +
         "add the mapping to sync.config.json (projects) manually, then Pull again.",
     )
     const longId = "ses_" + "z".repeat(40)
-    expect(keylessUnmappedLine([longId])).toContain(`(${shortId(longId)})`)
+    expect(keylessUnmappedLine([longId], tEn)).toContain(`(${shortId(longId)})`)
     const many = ["a", "b", "c", "d", "e"]
-    expect(keylessUnmappedLine(many)).toContain("(a, b, c, +2 more)")
-    expect(keylessUnmappedLine(many)).toContain("for 5 skipped conversation(s)")
+    expect(keylessUnmappedLine(many, tEn)).toContain("(a, b, c, +2 more)")
+    expect(keylessUnmappedLine(many, tEn)).toContain("for 5 skipped conversation(s)")
   })
   test("unmappedPromptLine names every project key", () => {
     expect(
       unmappedPromptLine([
         { projectKey: "p1", ids: ["a"] },
         { projectKey: "p2", ids: ["b", "c"] },
-      ]),
+      ], tEn),
     ).toBe(
       "Project mapping needed: p1, p2 — enter local folder(s) below, then click Map & retry Pull.",
     )
@@ -454,15 +483,15 @@ describe("rpcErrorMessage", () => {
           data: { message: "inner detail" },
         },
         text: "",
-      }),
+      }, tEn),
     ).toBe("inner detail")
   })
   test("falls back through json.message, json.error, transport error", () => {
     expect(
-      rpcErrorMessage({ ok: false, status: 400, json: { message: "bad input" }, text: "" }),
+      rpcErrorMessage({ ok: false, status: 400, json: { message: "bad input" }, text: "" }, tEn),
     ).toBe("bad input")
     expect(
-      rpcErrorMessage({ ok: false, status: 400, json: { error: "json error" }, text: "" }),
+      rpcErrorMessage({ ok: false, status: 400, json: { error: "json error" }, text: "" }, tEn),
     ).toBe("json error")
     expect(
       rpcErrorMessage({
@@ -471,26 +500,26 @@ describe("rpcErrorMessage", () => {
         json: { data: { message: "   " }, message: "  " },
         error: "fetch failed",
         text: "raw body",
-      }),
+      }, tEn),
     ).toBe("fetch failed")
   })
   test("text fallback collapses whitespace and truncates to 300 chars", () => {
     expect(
-      rpcErrorMessage({ ok: false, status: 500, json: "not-an-object", text: "  line1\n\n  line2\t" }),
+      rpcErrorMessage({ ok: false, status: 500, json: "not-an-object", text: "  line1\n\n  line2\t" }, tEn),
     ).toBe("line1 line2")
-    const msg = rpcErrorMessage({ ok: false, status: 500, text: "x".repeat(400) })
+    const msg = rpcErrorMessage({ ok: false, status: 500, text: "x".repeat(400) }, tEn)
     expect(msg).toHaveLength(300)
     expect(msg.endsWith("…")).toBe(true)
   })
   test("status / unreachable fallbacks when nothing else is available", () => {
-    expect(rpcErrorMessage({ ok: false, status: 503, text: "  " })).toBe(
+    expect(rpcErrorMessage({ ok: false, status: 503, text: "  " }, tEn)).toBe(
       "Request failed (HTTP 503)",
     )
-    expect(rpcErrorMessage({ ok: false, status: 0, text: "" })).toBe(
+    expect(rpcErrorMessage({ ok: false, status: 0, text: "" }, tEn)).toBe(
       "Could not reach the OpenCode server.",
     )
     expect(
-      rpcErrorMessage({ ok: false, status: 0, json: { data: { message: "" } }, error: "  " }),
+      rpcErrorMessage({ ok: false, status: 0, json: { data: { message: "" } }, error: "  " }, tEn),
     ).toBe("Could not reach the OpenCode server.")
   })
 })
@@ -502,7 +531,7 @@ describe("decodeRpcResponse", () => {
       status: 200,
       json: { output: { configured: true, repoDir: "C:\\repo" } },
       text: "",
-    })
+    }, tEn)
     expect(res).toEqual({ ok: true, value: { configured: true, repoDir: "C:\\repo" } })
   })
   test("ok + bare body -> typed value", () => {
@@ -512,12 +541,12 @@ describe("decodeRpcResponse", () => {
         status: 200,
         json: { sessions: [] },
         text: "",
-      }),
+      }, tEn),
     ).toEqual({ ok: true, value: { sessions: [] } })
   })
   test("ok but empty body -> ok:false with empty-response error", () => {
     for (const json of [undefined, null, { output: null }]) {
-      expect(decodeRpcResponse({ ok: true, status: 200, json, text: "" })).toEqual({
+      expect(decodeRpcResponse({ ok: true, status: 200, json, text: "" }, tEn)).toEqual({
         ok: false,
         error: "The server returned an empty response.",
       })
@@ -535,17 +564,108 @@ describe("decodeRpcResponse", () => {
           data: { message: "repository not configured" },
         },
         text: "",
-      }),
+      }, tEn),
     ).toEqual({ ok: false, error: "repository not configured" })
   })
   test("transport failure surfaces the error/text", () => {
-    expect(decodeRpcResponse({ ok: false, status: 0, text: "", error: "ECONNREFUSED" })).toEqual({
+    expect(decodeRpcResponse({ ok: false, status: 0, text: "", error: "ECONNREFUSED" }, tEn)).toEqual({
       ok: false,
       error: "ECONNREFUSED",
     })
-    expect(decodeRpcResponse({ ok: false, status: 502, text: "<html>bad gateway</html>" })).toEqual({
+    expect(decodeRpcResponse({ ok: false, status: 502, text: "<html>bad gateway</html>" }, tEn)).toEqual({
       ok: false,
       error: "<html>bad gateway</html>",
     })
+  })
+})
+
+describe("catalog parity", () => {
+  test("en and zh catalogs expose exactly the same keys", () => {
+    expect(Object.keys(zhCatalog).sort()).toEqual(Object.keys(enCatalog).sort())
+  })
+  test("every catalog value is a non-empty string", () => {
+    for (const catalog of [enCatalog, zhCatalog]) {
+      for (const [key, value] of Object.entries(catalog)) {
+        expect(typeof value).toBe("string")
+        expect(value.trim()).not.toBe("")
+        expect(key).not.toBe("")
+      }
+    }
+  })
+})
+
+describe("zh localization", () => {
+  test("describeSyncReport titles and counts come from the zh catalog", () => {
+    const out = describeSyncReport("Push", report({ errors: [{ id: "e1", error: "x" }] }), tZh)
+    expect(out.title).toBe("推送完成")
+    expect(out.toastTitle).toBe("推送完成")
+    expect(out.lines[0]).toBe("已推送 0，已拉取 0，已跳过 0，错误 1")
+    expect(out.lines[1]).toBe("错误 e1：x")
+    expect(out.toastMessage).toBe("已推送 0，已拉取 0，已跳过 0，错误 1; 错误 e1：x")
+    const pull = describeSyncReport("Pull", report(), tZh, { selectedOnly: true })
+    expect(pull.title).toBe("拉取完成")
+    expect(pull.lines).toEqual([
+      "没有与所选会话匹配的待拉取更新（该会话可能尚未进入中央仓库）。",
+    ])
+  })
+  test("skipped details keep the technical reason code but localize the wrapper", () => {
+    const out = describeSyncReport(
+      "Pull",
+      report({ skipped: [{ id: "s1", reason: "local-newer" }] }),
+      tZh,
+    )
+    expect(out.lines[1]).toBe("已跳过 s1：local-newer")
+    expect(out.toastMessage).toContain("已跳过 s1：local-newer")
+  })
+  test("overflow tails are localized", () => {
+    const skipped = [1, 2, 3, 4, 5].map((n) => ({ id: `s${n}`, reason: "r" }))
+    const out = describeSyncReport("Push", report({ skipped }), tZh)
+    expect(out.toastMessage).toContain("…另有 2 个已跳过")
+    const many = Array.from({ length: 22 }, (_, i) => ({ id: `s${i}`, reason: "r" }))
+    const inline = describeSyncReport("Push", report({ skipped: many }), tZh)
+    expect(inline.lines[inline.lines.length - 1]).toBe("…另有 2 个跳过/错误项")
+  })
+  test("fileMode label/description are localized; mode names stay literal", () => {
+    expect(fileModeLabel(undefined, tZh)).toBe("仓库默认")
+    expect(fileModeLabel("session", tZh)).toBe("session")
+    expect(fileModeDescription(undefined, tZh)).toContain("仓库默认")
+    expect(fileModeDescription(undefined, tZh)).toBe(
+      "推送现在收集文件：仓库默认（中央仓库配置的默认值）。",
+    )
+    expect(fileModeDescription("directory", tZh)).toBe("推送现在收集文件：directory。")
+  })
+  test("unmapped prompt and keyless lines are localized with placeholders filled", () => {
+    const prompt = unmappedPromptLine(
+      [
+        { projectKey: "p1", ids: ["a"] },
+        { projectKey: "p2", ids: ["b", "c"] },
+      ],
+      tZh,
+    )
+    expect(prompt).toContain("需要项目映射：p1, p2")
+    expect(prompt).toContain("映射并重试拉取")
+    const keyless = keylessUnmappedLine(["a", "b", "c", "d", "e"], tZh)
+    expect(keyless).toContain("有 5 个被跳过的会话项目键未知")
+    expect(keyless).toContain("（a, b, c，另 +2 个）")
+  })
+  test("untitled session rows use the zh catalog", () => {
+    const rows = buildSessionRows([sess({ id: "a", title: "  " })], tZh)
+    expect(rows[0].title).toBe("（无标题）")
+  })
+  test("rpc fallback messages are localized", () => {
+    expect(
+      decodeRpcResponse({ ok: true, status: 200, json: undefined, text: "" }, tZh),
+    ).toEqual({ ok: false, error: "服务器返回了空响应。" })
+    expect(rpcErrorMessage({ ok: false, status: 503, text: "  " }, tZh)).toBe(
+      "请求失败（HTTP 503）",
+    )
+    expect(rpcErrorMessage({ ok: false, status: 0, text: "" }, tZh)).toBe(
+      "无法连接 OpenCode 服务器。",
+    )
+  })
+  test("server-provided messages pass through untranslated", () => {
+    expect(
+      rpcErrorMessage({ ok: false, status: 400, json: { message: "repository not configured" } }, tZh),
+    ).toBe("repository not configured")
   })
 })
