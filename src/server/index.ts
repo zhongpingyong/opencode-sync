@@ -31,7 +31,7 @@ import * as config from "../core/config"
 import * as manifest from "../core/manifest"
 import * as sessionFiles from "../core/sessionFiles"
 import * as restore from "../core/restore"
-import type { SessionInfo, SyncDeps, FileMode } from "../core/types"
+import type { SessionInfo, SyncDeps, FileMode, SyncReport } from "../core/types"
 
 type Ctx = Plugin.Context
 /** The API session row returned by `ctx.session.get` / `list().data[]`. */
@@ -58,6 +58,31 @@ function defaultBackupDir(repoDir: string): string {
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
+}
+/**
+ * Append the manifest's projectKey to bare `unmapped-project` skips so the
+ * TUI (Task 10) can offer mapProject without asking the user for an opaque
+ * key: `unmapped-project` -> `unmapped-project:<projectKey>`. Additive only —
+ * the engine report and the RPC contract (reason is a plain string) are
+ * unchanged; entries missing from the manifest keep the bare reason. A
+ * failed manifest re-read never breaks the pull result.
+ */
+export async function enrichUnmapped(deps: SyncDeps, report: SyncReport): Promise<SyncReport> {
+  if (!report.skipped.some((s) => s.reason === "unmapped-project")) return report
+  let manifest
+  try {
+    manifest = await deps.readManifest(deps.repoDir)
+  } catch {
+    return report
+  }
+  return {
+    ...report,
+    skipped: report.skipped.map((s) => {
+      if (s.reason !== "unmapped-project") return s
+      const key = manifest.sessions[s.id]?.projectKey
+      return key === undefined || key === "" ? s : { ...s, reason: `unmapped-project:${key}` }
+    }),
+  }
 }
 
 /** Map an API session row to the core `SessionInfo` the engine/TUI consume. */
@@ -316,7 +341,8 @@ export default Plugin.define({
           }
           const sessionIds = Array.isArray(inp.sessionIds) ? (inp.sessionIds as string[]) : undefined
           const deps = await buildDeps(ctx)
-          return await enginePull(deps, { sessionIds })
+          const report = await enginePull(deps, { sessionIds })
+          return await enrichUnmapped(deps, report)
         } catch (err) {
           const message = errorMessage(err)
           return context.error("sync_error", message, { message })
