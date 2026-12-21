@@ -81,10 +81,11 @@ The OpenCode **Desktop** app loads a window-half GUI shell from `gui/` (exported
 - Footer actions: **Push selected**, **Pull selected**, **Pull all**, **Refresh**, and a **Files** button that cycles `repo default → session → directory`.
 - When a Pull skips sessions for an **unmapped project**, the dialog shows an inline local-directory field per project (prefilled with the current folder) and a **Map & retry Pull** button: it calls `mapProject` for each, then retries the same Pull. Projects past the inline field limit (or with an unknown key) get a manual-mapping note.
 - Results and errors appear inline in the dialog and as toasts.
+- **Languages:** the dialog follows the Desktop interface language via the host `I18n` service. Catalogs live in `gui/locales/<id>.json` — English (`en`, fallback) and Simplified Chinese (`zh`) ship today. Switch Desktop's interface language to 简体中文 to see the Chinese UI; other languages fall back to English. Adding a language is just a new catalog file with the same keys.
 
 First load: Desktop lists the plugin's provenance and requested capability (`server-rpc`) and asks you to **approve** it (approval is keyed to the files' SHA-256, so editing the GUI files prompts re-approval). The GUI shell only requests `server-rpc`; all reads/writes go through the existing server RPC contract.
 
-The GUI folder is self-contained (`gui/plugin.toml`, `gui/init.ts`, `gui/logic.ts`): Desktop's loader reads only files inside the plugin folder, and `logic.ts` holds the pure, unit-tested helpers.
+The GUI folder is self-contained (`gui/plugin.toml`, `gui/init.ts`, `gui/logic.ts`, `gui/locales/`): Desktop's loader reads only files inside the plugin folder, and `logic.ts` holds the pure, unit-tested helpers (wording is injected via a translator, so the same helpers serve every language).
 
 ## What syncs
 
