@@ -18,13 +18,12 @@
  */
 import { Plugin } from "@opencode/plugin"
 import { existsSync } from "node:fs"
-import { mkdir } from "node:fs/promises"
 import path from "node:path"
 import { homedir } from "node:os"
-import { randomUUID } from "node:crypto"
 
 import { SyncRpc } from "../rpc"
 import { push as enginePush, pull as enginePull } from "../core/engine"
+import { defaultBackupDir, initSync, STORAGE_KEYS } from "../core/init"
 import * as cli from "../core/cli"
 import * as git from "../core/git"
 import * as config from "../core/config"
@@ -37,23 +36,9 @@ type Ctx = Plugin.Context
 /** The API session row returned by `ctx.session.get` / `list().data[]`. */
 type ApiSession = Awaited<ReturnType<Ctx["session"]["get"]>>
 
-/** Local, per-machine plugin state keys (never the shared repo's identity). */
-const KEY_REPO_DIR = "repoDir"
-const KEY_MACHINE_ID = "machineId"
-const KEY_BACKUP_DIR = "backupDir"
-
 /** Default central-repo working dir when neither input nor state supplies one. */
 function defaultRepoDir(): string {
   return path.join(homedir(), ".opencode-sync")
-}
-
-/**
- * Local backup root defaults to a SIBLING of repoDir (`<repoDir>-backup`), which
- * is guaranteed outside repoDir (the engine refuses backups inside the repo).
- */
-function defaultBackupDir(repoDir: string): string {
-  const abs = path.resolve(repoDir)
-  return path.join(path.dirname(abs), `${path.basename(abs)}-backup`)
 }
 
 function errorMessage(err: unknown): string {
@@ -99,17 +84,30 @@ export function mapSession(s: ApiSession): SessionInfo {
   return info
 }
 
-/** Follow `cursor.next` so a large project is never truncated to one page. */
+/**
+ * Follow `cursor.next` so a large project is never truncated to one page.
+ * Guarded against a misbehaving host: a repeated (non-advancing) cursor or a
+ * runaway page count aborts readably instead of looping forever.
+ */
+const MAX_LIST_PAGES = 1000
 async function listAll(
   ctx: Ctx,
   filter: { directory?: string; parentID?: string },
 ): Promise<ApiSession[]> {
   const out: ApiSession[] = []
   let cursor: string | undefined
+  let pages = 0
   do {
     const res = await ctx.session.list({ ...filter, ...(cursor ? { cursor } : {}) })
     out.push(...res.data)
-    cursor = res.cursor.next ?? undefined
+    const next = res.cursor.next ?? undefined
+    if (next !== undefined && next === cursor) {
+      throw new Error("session list pagination did not advance (repeated cursor); aborting")
+    }
+    if (++pages > MAX_LIST_PAGES) {
+      throw new Error(`session list pagination exceeded ${MAX_LIST_PAGES} pages; aborting`)
+    }
+    cursor = next
   } while (cursor)
   return out
 }
@@ -173,12 +171,12 @@ export async function liveUpdated(ctx: Ctx, id: string): Promise<number | undefi
 
 /** This machine's stable id from local state (undefined before init). */
 async function storedMachineId(ctx: Ctx): Promise<string | undefined> {
-  const v = await ctx.storage.get(KEY_MACHINE_ID)
+  const v = await ctx.storage.get(STORAGE_KEYS.machineId)
   return typeof v === "string" && v !== "" ? v : undefined
 }
 
 async function storedRepoDir(ctx: Ctx): Promise<string | undefined> {
-  const v = await ctx.storage.get(KEY_REPO_DIR)
+  const v = await ctx.storage.get(STORAGE_KEYS.repoDir)
   return typeof v === "string" && v !== "" ? v : undefined
 }
 
@@ -194,7 +192,7 @@ async function buildDeps(ctx: Ctx): Promise<SyncDeps> {
   if (!repoDir || !machineId) {
     throw new Error("opencode-sync is not configured on this machine; run init first")
   }
-  const backupRaw = await ctx.storage.get(KEY_BACKUP_DIR)
+  const backupRaw = await ctx.storage.get(STORAGE_KEYS.backupDir)
   const backupDir =
     typeof backupRaw === "string" && backupRaw !== "" ? backupRaw : defaultBackupDir(repoDir)
 
@@ -247,57 +245,32 @@ export default Plugin.define({
 
       async init(input, context) {
         try {
-          const inp = (input ?? {}) as { repoUrl?: unknown; repoDir?: unknown }
-          const rawDir =
-            typeof inp.repoDir === "string" && inp.repoDir !== ""
-              ? inp.repoDir
-              : ((await storedRepoDir(ctx)) ?? defaultRepoDir())
-          const repoDir = path.resolve(rawDir)
-          const repoUrl =
-            typeof inp.repoUrl === "string" && inp.repoUrl.trim() !== "" ? inp.repoUrl : undefined
-
-          await mkdir(path.dirname(repoDir), { recursive: true })
-          const isGitRepo = existsSync(path.join(repoDir, ".git"))
-          if (repoUrl) {
-            if (isGitRepo) {
-              await git.gitSetRemote(repoDir, repoUrl)
-            } else if (existsSync(repoDir)) {
-              // Existing non-git dir: adopt it rather than clone over content.
-              await git.gitInit(repoDir)
-              await git.gitSetRemote(repoDir, repoUrl)
-            } else {
-              await git.gitClone(repoUrl, repoDir)
-            }
-          } else if (!isGitRepo) {
-            await mkdir(repoDir, { recursive: true })
-            await git.gitInit(repoDir)
+          const inp = (input ?? {}) as { repoUrl?: unknown; repoDir?: unknown; sanitize?: unknown }
+          if (inp.repoUrl !== undefined && typeof inp.repoUrl !== "string") {
+            throw new Error("init repoUrl must be a string")
           }
-
-          // This machine's stable identity lives in LOCAL state, never flipped
-          // by a shared config pulled from another machine.
-          let machineId = await storedMachineId(ctx)
-          if (!machineId) {
-            machineId = randomUUID()
-            await ctx.storage.set(KEY_MACHINE_ID, machineId)
+          if (inp.repoDir !== undefined && typeof inp.repoDir !== "string") {
+            throw new Error("init repoDir must be a string")
           }
-          const backupDir = defaultBackupDir(repoDir)
-          await ctx.storage.set(KEY_REPO_DIR, repoDir)
-          await ctx.storage.set(KEY_BACKUP_DIR, backupDir)
-
-          // Record the initializing machine in the shared config only when no
-          // machine has claimed it yet; never overwrite another machine's id.
-          const cfg = await config.readConfig(repoDir)
-          if (cfg.machineId === "") {
-            await config.writeConfig(repoDir, { ...cfg, machineId })
+          if (inp.sanitize !== undefined && typeof inp.sanitize !== "boolean") {
+            throw new Error("init sanitize must be a boolean")
           }
-
-          return {
-            ok: true,
-            repoDir,
-            message: repoUrl
-              ? `Central repo ready at ${repoDir} (origin ${repoUrl}); machineId ${machineId}.`
-              : `Local central repo ready at ${repoDir}; machineId ${machineId}. Add a remote with init({repoUrl}).`,
-          }
+          // The flow (prereq checks BEFORE mutating, idempotent/resumable,
+          // machineId derivation, private-repo warning) lives in core/init.
+          // Relative inputs resolve against the LOCATION directory, not the
+          // server process cwd.
+          return await initSync(
+            {
+              ...(typeof inp.repoUrl === "string" ? { repoUrl: inp.repoUrl } : {}),
+              ...(typeof inp.repoDir === "string" ? { repoDir: inp.repoDir } : {}),
+              ...(inp.sanitize === true ? { sanitize: true } : {}),
+            },
+            {
+              storage: ctx.storage,
+              baseDir: ctx.location.directory,
+              defaultRepoDir: defaultRepoDir(),
+            },
+          )
         } catch (err) {
           const message = errorMessage(err)
           return context.error("sync_error", message, { message })
@@ -366,7 +339,13 @@ export default Plugin.define({
             throw new Error("opencode-sync is not configured on this machine; run init first")
           }
           const cfg = await config.readConfig(repoDir)
-          const next = config.setProjectDir(cfg, inp.projectKey, machineId, path.resolve(inp.directory))
+          // Relative directories resolve against the location, like init's.
+          const next = config.setProjectDir(
+            cfg,
+            inp.projectKey,
+            machineId,
+            path.resolve(ctx.location.directory, inp.directory),
+          )
           await config.writeConfig(repoDir, next)
           return { ok: true }
         } catch (err) {

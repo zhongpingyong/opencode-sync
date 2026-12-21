@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs"
 import { dirname } from "node:path"
 import { run as realRun } from "./exec"
 import type { RunFn } from "./types"
@@ -64,9 +65,56 @@ export async function gitInit(dir: string, run?: RunFn): Promise<void> {
 /**
  * Clone `url` into `dir`. The target may not exist yet, so git runs from the
  * target's parent directory (which must exist) with the target as an argument.
+ * A missing parent is reported clearly instead of a misleading spawn ENOENT.
  */
 export async function gitClone(url: string, dir: string, run?: RunFn): Promise<void> {
-  await git(dirname(dir), ["clone", url, dir], run)
+  const parent = dirname(dir)
+  if (!existsSync(parent)) {
+    throw new Error(
+      `git clone target's parent directory does not exist: ${parent} (create it first, then retry)`,
+    )
+  }
+  await git(parent, ["clone", url, dir], run)
+}
+
+/** Fetch all refs from origin (used by init adoption to learn remote history). */
+export async function gitFetch(dir: string, run?: RunFn): Promise<void> {
+  await git(dir, ["fetch", "origin"], run)
+}
+
+/**
+ * Mixed reset to `ref`: moves HEAD + index, NEVER touches working-tree files.
+ * Init uses it to adopt remote history into an existing dir without losing
+ * local content.
+ */
+export async function gitResetMixed(dir: string, ref: string, run?: RunFn): Promise<void> {
+  await git(dir, ["reset", "--mixed", ref], run)
+}
+
+/** Rename the CURRENT branch to `name` (works on an unborn branch too). */
+export async function gitRenameBranch(dir: string, name: string, run?: RunFn): Promise<void> {
+  await git(dir, ["branch", "-m", name], run)
+}
+
+/** Track `upstream` (e.g. origin/main) on the current branch. */
+export async function gitSetUpstream(dir: string, upstream: string, run?: RunFn): Promise<void> {
+  await git(dir, ["branch", `--set-upstream-to=${upstream}`], run)
+}
+
+/**
+ * Tracked files MISSING from the working tree (`ls-files --deleted -z`,
+ * NUL-separated so unusual names survive). Init uses this after a mixed-reset
+ * adoption to restore remote files the local dir never had.
+ */
+export async function gitListDeleted(dir: string, run?: RunFn): Promise<string[]> {
+  const { stdout } = await git(dir, ["ls-files", "--deleted", "-z"], run)
+  return stdout.split("\0").filter((l) => l !== "")
+}
+
+/** Restore exactly the given paths from the index; other files are untouched. */
+export async function gitCheckoutPaths(dir: string, paths: string[], run?: RunFn): Promise<void> {
+  if (paths.length === 0) return
+  await git(dir, ["checkout", "--", ...paths], run)
 }
 
 /** Stage exactly the given paths. `--` keeps path-like flags from being parsed as options. */

@@ -1,5 +1,7 @@
 import { test, expect } from "bun:test"
-import { existsSync } from "node:fs"
+import { existsSync, statSync } from "node:fs"
+import { mkdtemp, mkdir, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import path from "node:path"
 import { opencodeCliPath, resolveOpencodeCliPath, type CliPathDeps } from "../../src/core/paths"
 
@@ -10,7 +12,7 @@ function deps(overrides: Partial<CliPathDeps> & { existing?: string[] }): CliPat
     platform: overrides.platform ?? "linux",
     env: overrides.env ?? {},
     home: overrides.home ?? "/home/tester",
-    exists: (file) => existing.has(file),
+    isFile: (file) => existing.has(file),
   }
 }
 
@@ -84,6 +86,53 @@ test("throws a clear actionable error when nothing is found", () => {
   const d = deps({ platform: "linux", env: { PATH: "/usr/bin" }, existing: [] })
   expect(() => resolveOpencodeCliPath(d)).toThrow(/opencode/i)
   expect(() => resolveOpencodeCliPath(d)).toThrow(/PATH/)
+})
+
+test("the not-found error names the scanned PATH dirs (actionable detail)", () => {
+  const d = deps({ platform: "linux", env: { PATH: "/usr/bin:/opt/tools" }, existing: [] })
+  let message = ""
+  try {
+    resolveOpencodeCliPath(d)
+  } catch (err) {
+    message = (err as Error).message
+  }
+  expect(message).toContain("/usr/bin")
+  expect(message).toContain("/opt/tools")
+})
+
+test("win32: quoted PATH entries are unquoted before scanning", () => {
+  const onPath = path.win32.join("C:\\my tools", "opencode.exe")
+  const d = deps({
+    platform: "win32",
+    home: "C:\\Users\\tester",
+    env: { PATH: '"C:\\my tools";C:\\other' },
+    existing: [onPath],
+  })
+  expect(resolveOpencodeCliPath(d)).toBe(onPath)
+})
+
+test("a candidate that is a DIRECTORY does not count (statSync().isFile semantics)", async () => {
+  const base = await mkdtemp(path.join(tmpdir(), "ocsync-paths-"))
+  try {
+    // A directory named like the binary must not satisfy the resolver.
+    const fakeBinDir = path.join(base, "bin")
+    await mkdir(path.join(fakeBinDir, "opencode.exe"), { recursive: true })
+    const d = deps({
+      platform: "win32",
+      home: base,
+      env: { LOCALAPPDATA: path.join(base, "absent"), PATH: fakeBinDir },
+      isFile: (file) => {
+        try {
+          return statSync(file).isFile()
+        } catch {
+          return false
+        }
+      },
+    })
+    expect(() => resolveOpencodeCliPath(d)).toThrow(/not found/i)
+  } finally {
+    await rm(base, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+  }
 })
 
 // Environment fact for this repo's dev machine (see task brief): the desktop

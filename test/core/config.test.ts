@@ -77,7 +77,7 @@ test("writeConfig/readConfig: round-trip, pretty JSON, creates missing dirs", as
   await writeConfig(repoDir, c)
   expect(await readConfig(repoDir)).toEqual(c)
   const text = await readFile(path.join(repoDir, "sync.config.json"), "utf8")
-  expect(text).toContain("\n") // pretty-printed
+  expect(text).toContain('\n  "') // pretty-printed indentation, not a single line
   expect(JSON.parse(text)).toEqual(c)
 })
 

@@ -79,7 +79,7 @@ test("backupFile: absent file returns null; a directory returns null", async () 
   expect(await backupFile(dir, backup)).toBeNull()
 })
 
-test("backupFile: deterministic — same file maps to the same backup path", async () => {
+test("backupFile: repeat backup never clobbers earlier version", async () => {
   const { backup } = await triple()
   const file = await putFile(path.join(await tempDir("proj"), "a.txt"), "V1")
 
@@ -87,12 +87,35 @@ test("backupFile: deterministic — same file maps to the same backup path", asy
   await writeFile(file, "V2", "utf8")
   const second = await backupFile(file, backup)
 
-  // Never clobber an earlier backup: the second copy lands beside the first.
+  // Never clobber an earlier backup: the second copy lands beside the first
+  // under the distinct `.bak-N` suffix.
   expect(first).not.toBeNull()
   expect(second).not.toBeNull()
   expect(second).not.toBe(first)
+  expect(second!.endsWith(".bak-1")).toBe(true)
   expect(await readFile(first!, "utf8")).toBe("V1")
   expect(await readFile(second!, "utf8")).toBe("V2")
+})
+
+test("backupFile: `.bak-N` never aliases a genuine sibling named a.txt.1", async () => {
+  const { backup } = await triple()
+  const proj = await tempDir("alias-proj")
+  const a = await putFile(path.join(proj, "a.txt"), "A1")
+  const sibling = await putFile(path.join(proj, "a.txt.1"), "SIBLING")
+
+  const first = await backupFile(a, backup)
+  await writeFile(a, "A2", "utf8")
+  const second = await backupFile(a, backup)
+  const siblingBackup = await backupFile(sibling, backup)
+
+  // Three DISTINCT paths: the repeat backup uses .bak-1, while the genuine
+  // a.txt.1 file mirrors to its own name — no aliasing, no clobber.
+  expect(new Set([first, second, siblingBackup]).size).toBe(3)
+  expect(second!.endsWith(".bak-1")).toBe(true)
+  expect(siblingBackup!.endsWith("a.txt.1")).toBe(true)
+  expect(await readFile(first!, "utf8")).toBe("A1")
+  expect(await readFile(second!, "utf8")).toBe("A2")
+  expect(await readFile(siblingBackup!, "utf8")).toBe("SIBLING")
 })
 
 // --- restoreFilesAdditive: backup-before-overwrite --------------------------
@@ -341,3 +364,30 @@ test("restore: separator variants of one path hit one dest and back up once", as
   expect(backups.length).toBe(1)
   expect(await readFile(path.join(backup, backups[0]!), "utf8")).toBe("ORIGINAL")
 })
+
+// ---------------------------------------------------------------------------
+// Task 11: win32 case-insensitive `restored` dedup
+// ---------------------------------------------------------------------------
+
+test("win32: case-variant spellings of one dest are reported once (first spelling wins)", async () => {
+  const { src, dest, backup } = await triple()
+  await putFile(path.join(src, "A.txt"), "NEW")
+
+  const result = await restoreFilesAdditive(["A.txt", "a.txt"], src, dest, backup, "win32")
+
+  expect(result.restored).toEqual(["A.txt"])
+  expect(await readFile(path.join(dest, "A.txt"), "utf8")).toBe("NEW")
+})
+
+test.skipIf(process.platform !== "win32")(
+  "posix semantics keep case-variants distinct in `restored` (platform override)",
+  async () => {
+    const { src, dest, backup } = await triple()
+    await putFile(path.join(src, "A.txt"), "NEW")
+
+    const result = await restoreFilesAdditive(["A.txt", "a.txt"], src, dest, backup, "linux")
+
+    // On NTFS both spellings hit the same file; posix semantics report both.
+    expect(result.restored).toEqual(["A.txt", "a.txt"])
+  },
+)

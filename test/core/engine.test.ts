@@ -1053,3 +1053,104 @@ test("push: re-push reuses the STORED projectKey when the local projectId differ
   expect(entry.updated).toBe(200)
   expect(h.calls("collectFiles")[0].args[2]).toBe(h.filesDirOf("proj_original"))
 })
+
+// --- Task 11: TOCTOU re-check + unrecorded-local-child cascade guard ---------
+
+test("pull: TOCTOU re-check refuses the delete when the root starts running mid-replacement", async () => {
+  const h = await harness()
+  h.sessions.set(ROOT, makeSession(ROOT, 100, { directory: h.localDir }))
+  h.sessions.set(CHILD, makeSession(CHILD, 100, { directory: h.localDir, parentID: ROOT }))
+  h.bundles.set(ROOT, treeFixture.root)
+  h.bundles.set(CHILD, treeFixture.child)
+  const rootEntry = makeEntry({ sourceId: ROOT, updated: 500, localId: { [MACHINE]: ROOT } })
+  // Child is UNCHANGED (incoming === live) so only the root enters replacement.
+  const childEntry = makeEntry({
+    sourceId: CHILD,
+    rootId: ROOT,
+    parentSourceId: ROOT,
+    updated: 100,
+    localId: { [MACHINE]: CHILD },
+  })
+  await h.seedRemote([rootEntry, childEntry])
+  await h.seedExport(rootEntry, treeFixture.root)
+  await h.seedExport(childEntry, treeFixture.child)
+
+  // Checks 1-2 (processEntry + descendant guard) see idle; the re-check
+  // immediately before the delete sees the root RUNNING (it started while
+  // backups were being taken).
+  const origIsRunning = h.deps.isRunning
+  let checks = 0
+  h.deps.isRunning = async (id) => {
+    checks++
+    if (checks >= 3 && id === ROOT) return true
+    return origIsRunning(id)
+  }
+
+  const report = await pull(h.deps, {})
+
+  expect(report.skipped).toContainEqual({ id: ROOT, reason: "running" })
+  expect(h.calls("deleteSession").length).toBe(0) // never deleted a running session
+  expect(h.sessions.has(ROOT)).toBe(true)
+  expect(h.sessions.has(CHILD)).toBe(true)
+  expect(report.pulled).toEqual([])
+})
+
+test("pull cascade: unrecorded local child with NEWER content is restored from backup, not clobbered", async () => {
+  const h = await harness()
+  h.sessions.set(ROOT, makeSession(ROOT, 100, { directory: h.localDir }))
+  // Local child is NEWER than the incoming entry and UNRECORDED for this
+  // machine (the manifest's localId only knows another machine's copy).
+  h.sessions.set(CHILD, makeSession(CHILD, 900, { directory: h.localDir, parentID: ROOT }))
+  h.bundles.set(ROOT, treeFixture.root)
+  h.bundles.set(CHILD, treeFixture.child)
+  const rootEntry = makeEntry({ sourceId: ROOT, updated: 500, localId: { [MACHINE]: ROOT } })
+  const childEntry = makeEntry({
+    sourceId: CHILD,
+    rootId: ROOT,
+    parentSourceId: ROOT,
+    updated: 500,
+    localId: { "machine-b": CHILD },
+  })
+  await h.seedRemote([rootEntry, childEntry])
+  await h.seedExport(rootEntry, treeFixture.root)
+  await h.seedExport(childEntry, treeFixture.child)
+
+  const report = await pull(h.deps, {})
+
+  expect(report.pulled).toContain(ROOT)
+  expect(report.skipped).toContainEqual({ id: CHILD, reason: "local-newer" })
+  // The child was re-imported from the LOCAL BACKUP, never the repo export.
+  const importedFiles = h.calls("importSession").map((c) => c.args[0] as string)
+  expect(importedFiles).toContain(path.join(h.backupDir, "sessions", "mirror", `${CHILD}.json`))
+  expect(importedFiles).not.toContain(h.exportPathOf(PROJECT, CHILD))
+  expect(h.sessions.has(CHILD)).toBe(true)
+  // The restore recorded this machine's localId for the child.
+  const m = await readManifest(h.repoDir)
+  expect(m.sessions[CHILD].localId[MACHINE]).toBe(CHILD)
+})
+
+test("pull cascade: unrecorded local child with OLDER content still takes the incoming version", async () => {
+  const h = await harness()
+  h.sessions.set(ROOT, makeSession(ROOT, 100, { directory: h.localDir }))
+  h.sessions.set(CHILD, makeSession(CHILD, 100, { directory: h.localDir, parentID: ROOT }))
+  h.bundles.set(ROOT, treeFixture.root)
+  h.bundles.set(CHILD, treeFixture.child)
+  const rootEntry = makeEntry({ sourceId: ROOT, updated: 500, localId: { [MACHINE]: ROOT } })
+  const childEntry = makeEntry({
+    sourceId: CHILD,
+    rootId: ROOT,
+    parentSourceId: ROOT,
+    updated: 500,
+    localId: { "machine-b": CHILD },
+  })
+  await h.seedRemote([rootEntry, childEntry])
+  await h.seedExport(rootEntry, treeFixture.root)
+  await h.seedExport(childEntry, treeFixture.child)
+
+  const report = await pull(h.deps, {})
+
+  expect(report.pulled).toContain(ROOT)
+  expect(report.pulled).toContain(CHILD)
+  const importedFiles = h.calls("importSession").map((c) => c.args[0] as string)
+  expect(importedFiles).toContain(h.exportPathOf(PROJECT, CHILD))
+})

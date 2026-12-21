@@ -41,19 +41,26 @@ export function projectLabel(directory: string): string {
  * child tree (the server/engine handles the tree, never the TUI).
  */
 export function buildSessionOptions(sessions: readonly SessionInfo[]): SessionOption[] {
-  return [...sessions]
+  // Sort by the DISPLAY title (empty titles render as "(untitled)"), so the
+  // tie-break order matches what the user sees, not the raw empty string.
+  return sessions
+    .map((s) => ({
+      updated: s.updated,
+      id: s.id,
+      option: {
+        title: s.title.trim() === "" ? "(untitled)" : s.title,
+        value: s.id,
+        description: `${formatUpdated(s.updated)} · ${projectLabel(s.directory)}`,
+        footer: s.directory,
+      },
+    }))
     .sort(
       (a, b) =>
         b.updated - a.updated ||
-        a.title.localeCompare(b.title) ||
+        a.option.title.localeCompare(b.option.title) ||
         (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
     )
-    .map((s) => ({
-      title: s.title.trim() === "" ? "(untitled)" : s.title,
-      value: s.id,
-      description: `${formatUpdated(s.updated)} · ${projectLabel(s.directory)}`,
-      footer: s.directory,
-    }))
+    .map((x) => x.option)
 }
 
 /** Shortened session id for toast detail lines (ids are long, toasts are not). */

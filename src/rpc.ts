@@ -100,6 +100,7 @@ export const SyncRpc = Rpc.define({
         properties: {
           repoUrl: { type: "string" },
           repoDir: { type: "string" },
+          sanitize: { type: "boolean" },
         },
         additionalProperties: false,
       },
@@ -108,9 +109,11 @@ export const SyncRpc = Rpc.define({
         properties: {
           ok: { type: "boolean" },
           repoDir: { type: "string" },
+          machineId: { type: "string" },
           message: { type: "string" },
+          warnings: { type: "array", items: { type: "string" } },
         },
-        required: ["ok", "repoDir", "message"],
+        required: ["ok", "repoDir", "machineId", "message", "warnings"],
         additionalProperties: false,
       },
       errors: ERRORS,

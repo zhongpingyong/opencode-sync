@@ -2,11 +2,14 @@ import { test, expect, describe } from "bun:test"
 import {
   setupSync,
   type SyncRpcClient,
+  type SyncTuiContext,
+  type RawSyncRpcClient,
   type StatusOutput,
   type InitOutput,
   type ListSessionsOutput,
   type MapProjectOutput,
 } from "../../src/tui/plugin"
+import { SyncRpc } from "../../src/rpc"
 import { buildSessionOptions } from "../../src/tui/format"
 import type { SyncReport, SessionInfo, FileMode } from "../../src/core/types"
 import type {
@@ -30,7 +33,7 @@ import type {
 
 type RpcHandlers = {
   status: (input: Record<string, never>) => Promise<StatusOutput>
-  init: (input: { repoUrl?: string; repoDir?: string }) => Promise<InitOutput>
+  init: (input: { repoUrl?: string; repoDir?: string; sanitize?: boolean }) => Promise<InitOutput>
   listSessions: (input: Record<string, never>) => Promise<ListSessionsOutput>
   push: (input: { sessionIds: string[]; fileMode?: FileMode }) => Promise<SyncReport>
   pull: (input?: { sessionIds?: string[] }) => Promise<SyncReport>
@@ -82,7 +85,13 @@ function makeHarness() {
 
   const handlers: RpcHandlers = {
     status: async () => ({ configured: true, repoDir: "/central", machineId: "machine-1" }),
-    init: async () => ({ ok: true, repoDir: "/central", message: "Central repo ready." }),
+    init: async () => ({
+      ok: true,
+      repoDir: "/central",
+      machineId: "machine-1",
+      message: "Central repo ready.",
+      warnings: [],
+    }),
     listSessions: async () => ({ sessions: [] }),
     push: async () => emptyReport(),
     pull: async () => emptyReport(),
@@ -116,14 +125,16 @@ function makeHarness() {
     },
   }
 
-  // Structural fake; `any` mirrors test/server.test.ts's fakeCtx convention.
-  // The real Context -> SyncTuiContext assignability is checked by tsc at
-  // src/tui/index.tsx (Plugin.define), not here.
-  const ctx: any = {
+  // Typed fake: SyncTuiContext catches drift in the dialog/keymap/toast/location
+  // surface this plugin consumes. The rpc return is cast because the fake
+  // implements the concrete SyncRpcClient mirror, not the host's unknown-typed
+  // RawSyncRpcClient (which also carries an events surface). Real Context ->
+  // SyncTuiContext assignability is checked by tsc at src/tui/index.tsx.
+  const ctx: SyncTuiContext = {
     get location() {
       return location
     },
-    client: { rpc: (_def: unknown) => rpc },
+    client: { rpc: (_def) => rpc as unknown as RawSyncRpcClient },
     keymap: {
       layer: (factory: () => KeymapLayer) => {
         layerCalls++
@@ -132,9 +143,9 @@ function makeHarness() {
     },
     ui: {
       dialog: {
-        select: async (options: DialogSelectOptions<string>) => {
-          selectCalls.push(options)
-          return selectResult
+        select: async <Value,>(options: DialogSelectOptions<Value>) => {
+          selectCalls.push(options as unknown as DialogSelectOptions<string>)
+          return selectResult as Value | undefined
         },
         prompt: async (options: DialogPromptOptions) => {
           promptCalls.push(options)
@@ -174,6 +185,7 @@ function makeHarness() {
 
   return {
     ctx,
+    rpc,
     calls,
     toasts,
     selectCalls,
@@ -245,6 +257,7 @@ describe("init flow (dispatch 'init')", () => {
     expect(h.promptCalls.map((p) => p.title)).toEqual([
       "opencode-sync: central repo URL",
       "opencode-sync: central repo directory",
+      "opencode-sync: sanitize exports (optional)",
     ])
     expect(h.rpcCalls("init")).toEqual([
       { method: "init", input: { repoUrl: "git@github.com:you/repo.git", repoDir: "/central" } },
@@ -308,7 +321,13 @@ describe("init flow (dispatch 'init')", () => {
     const h = makeHarness()
     setupSync(h.ctx)
     h.setPromptResults("", "")
-    h.handlers.init = async () => ({ ok: false, repoDir: "/central", message: "Could not clone." })
+    h.handlers.init = async () => ({
+      ok: false,
+      repoDir: "/central",
+      machineId: "machine-1",
+      message: "Could not clone.",
+      warnings: [],
+    })
     h.command("opencode-sync.sync").run("init")
     await h.flush()
     const t = h.toastByTitle("opencode-sync init")
@@ -335,6 +354,64 @@ describe("init flow (dispatch 'init')", () => {
     await h.flush()
     expect(h.rpcCalls("status").length).toBe(1)
     expect(h.rpcCalls("init").length).toBe(0)
+  })
+  test("sanitize prompt 'yes' -> init({sanitize:true})", async () => {
+    const h = makeHarness()
+    setupSync(h.ctx)
+    h.setPromptResults("git@x:y.git", "/d", "YES")
+    h.command("opencode-sync.sync").run("init")
+    await h.flush()
+    expect(h.rpcCalls("init")[0].input).toEqual({
+      repoUrl: "git@x:y.git",
+      repoDir: "/d",
+      sanitize: true,
+    })
+  })
+  test("sanitize prompt Esc/empty means no: init proceeds WITHOUT sanitize", async () => {
+    const h = makeHarness()
+    setupSync(h.ctx)
+    h.setPromptResults("git@x:y.git", "/d", undefined)
+    h.command("opencode-sync.sync").run("init")
+    await h.flush()
+    expect(h.rpcCalls("init")[0].input).toEqual({ repoUrl: "git@x:y.git", repoDir: "/d" })
+  })
+  test("init warnings (private repo) surface as warning toasts", async () => {
+    const h = makeHarness()
+    setupSync(h.ctx)
+    h.setPromptResults("", "")
+    h.handlers.init = async () => ({
+      ok: true,
+      repoDir: "/central",
+      machineId: "machine-1",
+      message: "Central repo ready.",
+      warnings: ["Use a PRIVATE GitHub repo."],
+    })
+    h.command("opencode-sync.sync").run("init")
+    await h.flush()
+    const warning = h.toasts.find((t) => t.variant === "warning")
+    expect(warning?.message).toBe("Use a PRIVATE GitHub repo.")
+  })
+  test("fake rpc client mirrors exactly the SyncRpc contract method names (drift guard)", () => {
+    const h = makeHarness()
+    expect(Object.keys(h.rpc).sort()).toEqual(Object.keys(SyncRpc.methods).sort())
+  })
+})
+
+describe("dispatch last-resort guard", () => {
+  test("a rejecting host dialog surfaces an error toast, never an unhandled rejection", async () => {
+    const h = makeHarness()
+    // Sabotage the select dialog: the host contract resolves undefined on Esc,
+    // but a hypothetical rejection must still end in a readable toast.
+    const origSelect = h.ctx.ui.dialog.select
+    ;(h.ctx.ui.dialog as { select: unknown }).select = async () => {
+      throw new Error("dialog exploded")
+    }
+    setupSync(h.ctx)
+    h.command("opencode-sync.sync").run("")
+    await h.flush()
+    const t = h.toasts.find((x) => x.variant === "error")
+    expect(t?.message).toBe("dialog exploded")
+    ;(h.ctx.ui.dialog as { select: unknown }).select = origSelect
   })
 })
 

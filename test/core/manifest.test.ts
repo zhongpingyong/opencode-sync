@@ -59,7 +59,7 @@ test("writeManifest/readManifest: round-trip, pretty JSON, creates missing dirs"
   await writeManifest(repoDir, m)
   expect(await readManifest(repoDir)).toEqual(m)
   const text = await readFile(path.join(repoDir, "manifest.json"), "utf8")
-  expect(text).toContain("\n") // pretty-printed, not a single line
+  expect(text).toContain('\n  "') // pretty-printed indentation, not a single line
   expect(JSON.parse(text)).toEqual(m)
 })
 

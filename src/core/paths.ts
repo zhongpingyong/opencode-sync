@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs"
+import { statSync } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
 
@@ -10,7 +10,8 @@ export type CliPathDeps = {
   platform: NodeJS.Platform
   env: Record<string, string | undefined>
   home: string
-  exists: (file: string) => boolean
+  /** True only for an existing REGULAR file (a dir named `opencode` doesn't count). */
+  isFile: (file: string) => boolean
 }
 
 /** Path semantics follow the *target* platform, not the host running the code. */
@@ -40,18 +41,30 @@ function installCandidates({ platform, env, home }: CliPathDeps): string[] {
 }
 
 /**
+ * PATH entries for the target platform: split on its delimiter, trimmed, and
+ * unquoted — Windows PATH entries may be wrapped in double quotes
+ * (`"C:\Program Files\tool"`), which would otherwise never match a real path.
+ */
+function pathDirs({ platform, env }: CliPathDeps): string[] {
+  const p = pathFor(platform)
+  return (env.PATH ?? "")
+    .split(p.delimiter)
+    .map((dir) => dir.trim().replace(/^"(.*)"$/, "$1"))
+    .filter((dir) => dir !== "")
+}
+
+/**
  * Scan PATH for a directly-spawnable binary. On Windows only `.exe` counts:
  * `run` uses execFile without a shell, which cannot launch `.cmd`/`.bat` shims.
  */
-function findOnPath({ platform, env, exists }: CliPathDeps): string | undefined {
-  const p = pathFor(platform)
-  const exts = platform === "win32" ? [".exe"] : [""]
-  for (const dir of (env.PATH ?? "").split(p.delimiter)) {
-    if (!dir) continue
+function findOnPath(deps: CliPathDeps): string | undefined {
+  const p = pathFor(deps.platform)
+  const exts = deps.platform === "win32" ? [".exe"] : [""]
+  for (const dir of pathDirs(deps)) {
     for (const name of ["opencode", "opencode-cli"]) {
       for (const ext of exts) {
         const file = p.join(dir, name + ext)
-        if (exists(file)) return file
+        if (deps.isFile(file)) return file
       }
     }
   }
@@ -62,16 +75,28 @@ function findOnPath({ platform, env, exists }: CliPathDeps): string | undefined 
 export function resolveOpencodeCliPath(deps: CliPathDeps): string {
   const candidates = installCandidates(deps)
   for (const file of candidates) {
-    if (deps.exists(file)) return file
+    if (deps.isFile(file)) return file
   }
   const onPath = findOnPath(deps)
   if (onPath) return onPath
+  const dirs = pathDirs(deps)
   throw new Error(
     "opencode CLI not found. Install OpenCode (https://opencode.ai) or put " +
-      "`opencode`/`opencode-cli` on PATH. Checked: " +
+      "`opencode`/`opencode-cli` on PATH. Checked install locations: " +
       candidates.join(", ") +
-      " and PATH entries.",
+      "; PATH dirs: " +
+      (dirs.length > 0 ? dirs.join(", ") : "(PATH is empty)") +
+      ".",
   )
+}
+
+/** Default candidate check: an existing REGULAR file, never a directory. */
+function isRegularFile(file: string): boolean {
+  try {
+    return statSync(file).isFile()
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -83,6 +108,6 @@ export function opencodeCliPath(): string {
     platform: process.platform,
     env: process.env,
     home: homedir(),
-    exists: existsSync,
+    isFile: isRegularFile,
   })
 }

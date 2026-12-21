@@ -1,11 +1,25 @@
 import { test, expect, describe } from "bun:test"
 import { SyncRpc } from "../src/rpc"
+import type { SyncRpcClient } from "../src/tui/plugin"
 
 /**
  * Contract shape for the opencode-sync RPC surface (Task 9). The TUI (Task 10)
  * depends on these method names and schema shapes; this locks the contract.
  */
 const METHODS = ["status", "init", "listSessions", "push", "pull", "mapProject"] as const
+
+/**
+ * Compile-time drift guard (Task 11): the TUI's typed SyncRpcClient mirror must
+ * cover EXACTLY the contract's method names. tsc fails if either side drifts.
+ */
+type Assert<T extends true> = T
+type _ClientKeysMatchContract = Assert<
+  keyof SyncRpcClient extends keyof (typeof SyncRpc)["methods"]
+    ? keyof (typeof SyncRpc)["methods"] extends keyof SyncRpcClient
+      ? true
+      : false
+    : false
+>
 
 describe("SyncRpc contract", () => {
   test("id is the namespaced opencode-sync (never generic /sync)", () => {
@@ -96,5 +110,16 @@ describe("SyncRpc contract", () => {
     const output = (SyncRpc.methods as Record<string, any>).status.output
     expect(output.required).toEqual(expect.arrayContaining(["configured", "repoDir", "machineId"]))
     expect(output.properties.configured.type).toBe("boolean")
+  })
+
+  test("init input accepts optional sanitize; output carries machineId + warnings", () => {
+    const method = (SyncRpc.methods as Record<string, any>).init
+    expect(method.input.properties.sanitize.type).toBe("boolean")
+    expect(method.input.required ?? []).not.toContain("sanitize")
+    expect(method.output.required).toEqual(
+      expect.arrayContaining(["ok", "repoDir", "machineId", "message", "warnings"]),
+    )
+    expect(method.output.properties.warnings.type).toBe("array")
+    expect(method.output.properties.warnings.items.type).toBe("string")
   })
 })

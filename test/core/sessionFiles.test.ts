@@ -441,3 +441,66 @@ test.skipIf(process.platform === "win32" || (typeof process.getuid === "function
     }
   },
 )
+
+// ---------------------------------------------------------------------------
+// Task 11: win32 case-insensitive dedup + no residue on late copy failure
+// ---------------------------------------------------------------------------
+
+test("win32: case-variant spellings of ONE file are deduplicated (first spelling wins)", async () => {
+  const project = await tempDir("case-proj")
+  const dest = await tempDir("case-dest")
+  const a = await putFile(path.join(project, "src", "A.ts"), "A")
+  const variant = path.join(project, "src", "a.ts")
+  const copied = await collectFiles([a, variant], project, dest, "win32")
+  expect(copied).toEqual(["src/A.ts"])
+  expect(await listFiles(dest)).toEqual(["src/A.ts"])
+})
+
+test.skipIf(process.platform !== "win32")(
+  "posix semantics keep case-variants distinct (platform override)",
+  async () => {
+    const project = await tempDir("case-proj2")
+    const dest = await tempDir("case-dest2")
+    const a = await putFile(path.join(project, "src", "A.ts"), "A")
+    // On NTFS both spellings name the same file; with posix semantics they are
+    // two entries and both are reported (the host FS still stores one file).
+    const copied = await collectFiles([a, path.join(project, "src", "a.ts")], project, dest, "linux")
+    expect(copied).toEqual(["src/A.ts", "src/a.ts"])
+  },
+)
+
+test("a blocked target (pre-existing dir) fails cleanly: no temp residue, others still collected", async () => {
+  const project = await tempDir("block-proj")
+  const dest = await tempDir("block-dest")
+  const blocked = await putFile(path.join(project, "sub", "a.txt"), "A")
+  const good = await putFile(path.join(project, "good.txt"), "G")
+  // A DIRECTORY at the target path makes the final rename fail.
+  await mkdir(path.join(dest, "sub", "a.txt"), { recursive: true })
+  const copied = await collectFiles([blocked, good], project, dest)
+  expect(copied).toEqual(["good.txt"])
+  // The blocking directory is untouched; no `.ocsync-copy-*` temp file remains.
+  expect(await listFiles(dest)).toEqual(["good.txt"])
+  const entries = await readdir(path.join(dest, "sub"), { withFileTypes: true })
+  expect(entries.map((e) => e.name)).toEqual(["a.txt"])
+  expect(entries[0]!.isDirectory()).toBe(true)
+})
+
+test.skipIf(process.platform === "win32")(
+  "an unreadable source leaves NO empty-dir residue (dirs created only for a successful copy)",
+  async () => {
+    const project = await tempDir("residue-proj")
+    const dest = path.join(await tempDir("residue-base"), "dest") // does not exist yet
+    const bad = await putFile(path.join(project, "deep", "nested", "bad.txt"), "B")
+    await chmod(bad, 0o000)
+    try {
+      const copied = await collectFiles([bad], project, dest)
+      expect(copied).toEqual([])
+      // Neither dest nor any intermediate dir was left behind.
+      expect(await listFiles(dest)).toEqual([])
+      const { existsSync } = await import("node:fs")
+      expect(existsSync(dest)).toBe(false)
+    } finally {
+      await chmod(bad, 0o644)
+    }
+  },
+)

@@ -352,3 +352,43 @@ describe("review polish: defensive validation", () => {
     expect(out.message).toMatch(/empty/i)
   })
 })
+
+describe("Task 11: init wiring + pagination guard", () => {
+  test("init resolves a relative repoDir against the location directory", async () => {
+    const location = await tempDir()
+    const { ctx, handlers } = fakeCtx({ rows: [], directory: location })
+    await plugin.setup(ctx)
+    const out = await handlers().init({ repoDir: "central" }, callCtx)
+    expect(out.ok).toBe(true)
+    expect(out.repoDir).toBe(path.join(location, "central"))
+    expect(typeof out.machineId).toBe("string")
+    expect(out.warnings.join(" ")).toMatch(/PRIVATE/i)
+  })
+
+  test("init rejects a non-boolean sanitize with a readable sync_error", async () => {
+    const { ctx, handlers } = fakeCtx({ rows: [] })
+    await plugin.setup(ctx)
+    const out = await handlers().init({ sanitize: "yes" }, callCtx)
+    expect(out.type).toBe("sync_error")
+    expect(out.message).toMatch(/sanitize/)
+  })
+
+  test("listSessions aborts readably when the pagination cursor does not advance", async () => {
+    const { ctx, handlers } = fakeCtx({ rows: [] })
+    ctx.session.list = async () => ({ data: [], cursor: { next: "stuck" } })
+    await plugin.setup(ctx)
+    const out = await handlers().listSessions({}, callCtx)
+    expect(out.type).toBe("sync_error")
+    expect(out.message).toMatch(/pagination/i)
+  })
+
+  test("listSessions aborts readably after the page cap (runaway cursor)", async () => {
+    const { ctx, handlers } = fakeCtx({ rows: [] })
+    let n = 0
+    ctx.session.list = async () => ({ data: [], cursor: { next: String(++n) } })
+    await plugin.setup(ctx)
+    const out = await handlers().listSessions({}, callCtx)
+    expect(out.type).toBe("sync_error")
+    expect(out.message).toMatch(/pages/i)
+  })
+})

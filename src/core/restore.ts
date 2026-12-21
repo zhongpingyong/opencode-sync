@@ -1,6 +1,6 @@
 import { constants, copyFile, lstat, mkdir, realpath, stat } from "node:fs/promises"
 import path from "node:path"
-import { isSafeRelPath } from "./sessionFiles"
+import { isInside, isSafeRelPath } from "./sessionFiles"
 
 /**
  * Additive restore + backup (v1 safety net).
@@ -17,17 +17,9 @@ import { isSafeRelPath } from "./sessionFiles"
  * followed by the remaining components as nested dirs. The mapping is
  * collision-free and keeps provenance. An existing backup is NEVER clobbered:
  * if the mirrored target already exists (earlier call), the copy lands at
- * `<target>.1`, `<target>.2`, … so no historical backup is silently lost.
+ * `<target>.bak-1`, `<target>.bak-2`, … — a distinct suffix so it can never
+ * alias a genuine sibling file actually named `a.txt.1`.
  */
-
-/**
- * Lexical containment: `candidate` must be strictly inside `root` (both
- * absolute and normalized). Same rule as sessionFiles' private `isInside`.
- */
-function isInside(root: string, candidate: string): boolean {
-  const rel = path.relative(root, candidate)
-  return rel !== "" && rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel)
-}
 
 /**
  * Copy `filePath` into `backupDir` under the deterministic mirrored layout
@@ -50,7 +42,8 @@ export async function backupFile(filePath: string, backupDir: string): Promise<s
   const base = path.join(path.resolve(backupDir), encodeURIComponent(root), ...components)
   await mkdir(path.dirname(base), { recursive: true })
 
-  // COPYFILE_EXCL + counter: keep every earlier backup, race-safe.
+  // COPYFILE_EXCL + counter: keep every earlier backup, race-safe. The `.bak-N`
+  // suffix cannot alias a genuine sibling file named `<file>.1`.
   let target = base
   for (let n = 1; ; n++) {
     try {
@@ -58,7 +51,7 @@ export async function backupFile(filePath: string, backupDir: string): Promise<s
       return target
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "EEXIST") {
-        target = `${base}.${n}`
+        target = `${base}.bak-${n}`
         continue
       }
       throw err
@@ -117,13 +110,20 @@ async function staysInside(realRoot: string, target: string): Promise<boolean> {
  * no overwrite happens.
  *
  * Returns `/`-normalized relPaths: `restored` (deduplicated, first-restored
- * order) and `backedUp` (once per pre-existing dest that was backed up).
+ * order; on case-insensitive filesystems — win32 — case-variant spellings of
+ * one path are deduplicated case-insensitively, first spelling wins) and
+ * `backedUp` (once per pre-existing dest that was backed up).
+ *
+ * NOTE: a src entry that is a symlink pointing OUTSIDE srcDir is followed for
+ * READ (its content is copied in); this is safe because every WRITE still
+ * lands inside destDir (lexical + symlink containment checks below).
  */
 export async function restoreFilesAdditive(
   relPaths: string[],
   srcDir: string,
   destDir: string,
   backupDir: string,
+  platform: NodeJS.Platform = process.platform,
 ): Promise<{ restored: string[]; backedUp: string[] }> {
   const srcRoot = path.resolve(srcDir)
   const destRoot = path.resolve(destDir)
@@ -177,8 +177,10 @@ export async function restoreFilesAdditive(
       await copyFile(src, dest)
       // Mark dests we created ourselves so later duplicates don't back them up.
       processedDests.add(await realpath(dest).catch(() => dest))
-      if (!restoredSeen.has(norm)) {
-        restoredSeen.add(norm)
+      // win32: `A.txt` and `a.txt` name one file — report it once.
+      const restoredKey = platform === "win32" ? norm.toLowerCase() : norm
+      if (!restoredSeen.has(restoredKey)) {
+        restoredSeen.add(restoredKey)
         restored.push(norm)
       }
     } catch {

@@ -52,12 +52,18 @@ import {
  * single cast below is the same pattern the server handlers use for inputs.
  */
 export type StatusOutput = { configured: boolean; repoDir: string; machineId: string }
-export type InitOutput = { ok: boolean; repoDir: string; message: string }
+export type InitOutput = {
+  ok: boolean
+  repoDir: string
+  machineId: string
+  message: string
+  warnings: string[]
+}
 export type ListSessionsOutput = { sessions: SessionInfo[] }
 export type MapProjectOutput = { ok: boolean }
 export type SyncRpcClient = {
   status: (input: Record<string, never>) => Promise<StatusOutput>
-  init: (input: { repoUrl?: string; repoDir?: string }) => Promise<InitOutput>
+  init: (input: { repoUrl?: string; repoDir?: string; sanitize?: boolean }) => Promise<InitOutput>
   listSessions: (input: Record<string, never>) => Promise<ListSessionsOutput>
   push: (input: { sessionIds: string[]; fileMode?: FileMode }) => Promise<SyncReport>
   pull: (input?: { sessionIds?: string[] }) => Promise<SyncReport>
@@ -107,7 +113,7 @@ export function setupSync(ctx: SyncTuiContext): void {
       title: "opencode-sync: central repo URL",
       description:
         "Git remote URL of your central sync repo (e.g. git@github.com:you/opencode-sync.git). " +
-        "Leave empty for a local-only repo. Esc cancels.",
+        "Use a PRIVATE repo. Leave empty for a local-only repo. Esc cancels.",
       placeholder: "git@github.com:you/opencode-sync.git",
     })
     if (url === undefined) return
@@ -119,12 +125,26 @@ export function setupSync(ctx: SyncTuiContext): void {
       placeholder: "~/.opencode-sync",
     })
     if (dir === undefined) return
+    // Optional sanitize flag, wired through init into the repo config and on
+    // to every export. Esc/empty means "no" (it does not cancel the init).
+    const sanitizeAnswer = await ctx.ui.dialog.prompt({
+      title: "opencode-sync: sanitize exports (optional)",
+      description:
+        "Type 'yes' to sanitize exported conversations (recommended when the repo is shared). " +
+        "Leave empty or press Esc for no.",
+      placeholder: "no",
+    })
+    const sanitize = /^(y|yes|true)$/i.test((sanitizeAnswer ?? "").trim())
     try {
       const out = await rpc.init({
         ...(url.trim() !== "" ? { repoUrl: url.trim() } : {}),
         ...(dir.trim() !== "" ? { repoDir: dir.trim() } : {}),
+        ...(sanitize ? { sanitize: true } : {}),
       })
       toast("opencode-sync init", out.message, out.ok ? "success" : "warning")
+      for (const warning of out.warnings ?? []) {
+        toast("opencode-sync", warning, "warning")
+      }
     } catch (err) {
       toast("opencode-sync init failed", rpcErrorMessage(err), "error")
     }
@@ -307,11 +327,21 @@ export function setupSync(ctx: SyncTuiContext): void {
   }
 
   async function dispatch(input?: string): Promise<void> {
-    if ((input ?? "").trim() === "init") {
-      await runInit()
-      return
+    try {
+      if ((input ?? "").trim() === "init") {
+        await runInit()
+        return
+      }
+      await openSync()
+    } catch (err) {
+      // Last-resort guard: a host dialog/RPC rejection never escapes silently.
+      toast("opencode-sync", rpcErrorMessage(err), "error")
     }
-    await openSync()
+  }
+
+  /** Fire-and-forget with a catch: no unhandled rejection can escape a command. */
+  function fire(promise: Promise<void>): void {
+    promise.catch((err) => toast("opencode-sync", rpcErrorMessage(err), "error"))
   }
 
   ctx.keymap.layer(() => ({
@@ -325,7 +355,7 @@ export function setupSync(ctx: SyncTuiContext): void {
         palette: true,
         slash: { name: "ocsync", arguments: true },
         run: (input?: string) => {
-          void dispatch(input)
+          fire(dispatch(input))
         },
       },
       {
@@ -335,7 +365,7 @@ export function setupSync(ctx: SyncTuiContext): void {
         group: "opencode-sync",
         palette: true,
         run: () => {
-          void runInit()
+          fire(runInit())
         },
       },
     ],

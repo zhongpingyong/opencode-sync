@@ -1,4 +1,6 @@
-import { copyFile, mkdir, readdir, realpath, stat } from "node:fs/promises"
+import { randomUUID } from "node:crypto"
+import { existsSync } from "node:fs"
+import { copyFile, mkdir, readdir, realpath, rename, rmdir, stat, unlink } from "node:fs/promises"
 import path from "node:path"
 import type { ExportBundle } from "./types"
 
@@ -44,11 +46,44 @@ export function extractWrittenPaths(bundle: ExportBundle): string[] {
  * Lexical containment: `candidate` must be strictly inside `root` (both
  * absolute and normalized). Rejects `..` escapes, the root itself, and
  * foreign absolute paths (`path.relative` yields `..`-prefixed or, across
- * Windows drives, an absolute result).
+ * Windows drives, an absolute result). Shared with restore.ts (single rule,
+ * no drift).
  */
-function isInside(root: string, candidate: string): boolean {
+export function isInside(root: string, candidate: string): boolean {
   const rel = path.relative(root, candidate)
   return rel !== "" && rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel)
+}
+
+/**
+ * Place `src` at `target` under `destRoot`: copy to a TEMP file in destRoot
+ * first, then create the target's parent dirs and rename into place. A late
+ * failure (copy or rename) removes the temp file and any dirs this call
+ * created, bottom-up and empty-only — no empty-dir residue, and an existing
+ * file at `target` is replaced atomically (rename), never left half-written.
+ */
+async function placeFile(src: string, target: string, destRoot: string): Promise<void> {
+  // Dirs that do not exist yet, leaf-first: exactly what this call may create.
+  const created: string[] = []
+  let cur = path.dirname(target)
+  for (;;) {
+    if (existsSync(cur)) break
+    created.push(cur)
+    const parent = path.dirname(cur)
+    if (parent === cur) break
+    cur = parent
+  }
+  const tmp = path.join(destRoot, `.ocsync-copy-${randomUUID()}`)
+  try {
+    await mkdir(destRoot, { recursive: true })
+    await copyFile(src, tmp)
+    await mkdir(path.dirname(target), { recursive: true })
+    await rename(tmp, target)
+  } catch (err) {
+    await unlink(tmp).catch(() => {})
+    // rmdir only removes EMPTY dirs: pre-existing content is never touched.
+    for (const d of created) await rmdir(d).catch(() => {})
+    throw err
+  }
 }
 
 /**
@@ -76,13 +111,16 @@ export function isSafeRelPath(relPath: string): boolean {
  * (lexically AND after symlink resolution), has no normalizer-escape component
  * (see `isSafeRelPath`), and names an existing regular file; anything else is
  * skipped, never thrown. Returns the posix-style relative paths actually
- * copied, deduplicated, in first-copied order. Nothing is ever written outside
- * `destDir`.
+ * copied, deduplicated, in first-copied order. On case-insensitive filesystems
+ * (win32) `src/A.ts` and `src/a.ts` name ONE file and are deduplicated
+ * case-insensitively (first spelling wins); pass `platform` to override the
+ * host default in tests. Nothing is ever written outside `destDir`.
  */
 export async function collectFiles(
   paths: string[],
   projectDir: string,
   destDir: string,
+  platform: NodeJS.Platform = process.platform,
 ): Promise<string[]> {
   const root = path.resolve(projectDir)
   const dest = path.resolve(destDir)
@@ -93,7 +131,7 @@ export async function collectFiles(
   } catch {
     // projectDir absent: nothing inside it can exist, every path will skip.
   }
-  const copied = new Set<string>()
+  const copied = new Map<string, string>()
   for (const p of paths) {
     if (typeof p !== "string" || p.length === 0) continue
     try {
@@ -106,15 +144,17 @@ export async function collectFiles(
       if (!isInside(realRoot, real)) continue
       const relPath = path.relative(root, resolved)
       if (!isSafeRelPath(relPath)) continue
+      const relPosix = relPath.split(path.sep).join("/")
+      const key = platform === "win32" ? relPosix.toLowerCase() : relPosix
+      if (copied.has(key)) continue
       const target = path.join(dest, relPath)
-      await mkdir(path.dirname(target), { recursive: true })
-      await copyFile(resolved, target)
-      copied.add(relPath.split(path.sep).join("/"))
+      await placeFile(resolved, target, dest)
+      copied.set(key, relPosix)
     } catch {
       // One bad path (missing, unreadable, race) never aborts the collection.
     }
   }
-  return [...copied]
+  return [...copied.values()]
 }
 
 /** Normalize an ignore pattern to a bare posix-style name or project-relative path. */
@@ -168,8 +208,7 @@ export async function collectDirectory(
         }
         if (!entry.isFile()) continue
         const target = path.join(dest, rel)
-        await mkdir(path.dirname(target), { recursive: true })
-        await copyFile(full, target)
+        await placeFile(full, target, dest)
         copied.push(rel.split(path.sep).join("/"))
       } catch {
         // One unreadable/failing entry never aborts the walk (matches collectFiles).

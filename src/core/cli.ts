@@ -29,7 +29,8 @@ export class CliError extends Error {
 export class SessionAlreadyExistsError extends CliError {
   constructor(failure: CliFailure) {
     super(
-      "Session already exists locally: import is content-addressed, so identical content is not imported twice.",
+      "Session already exists locally: import dedups on ids (the bundle's session id or its " +
+        "message ids already exist), so it is not imported twice.",
       failure,
     )
     this.name = "SessionAlreadyExistsError"

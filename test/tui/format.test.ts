@@ -105,6 +105,15 @@ describe("buildSessionOptions", () => {
     ])
     expect(byId.map((o) => o.value)).toEqual(["a", "b"])
   })
+  test("updated tie uses the DISPLAY title: blank and literal '(untitled)' tie-break by id", () => {
+    // Both rows render "(untitled)"; the raw "" must not sort before the
+    // literal title — equal display titles fall through to the id tie-break.
+    const opts = buildSessionOptions([
+      sess({ id: "z", updated: 5, title: "" }),
+      sess({ id: "a", updated: 5, title: "(untitled)" }),
+    ])
+    expect(opts.map((o) => o.value)).toEqual(["a", "z"])
+  })
   test("does not mutate the input array", () => {
     const sessions = [sess({ id: "x", updated: 1 }), sess({ id: "y", updated: 9 })]
     const before = sessions.map((s) => s.id)

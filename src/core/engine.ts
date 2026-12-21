@@ -242,6 +242,10 @@ export async function push(deps: SyncDeps, input: PushInput): Promise<SyncReport
   } catch (err) {
     // The remote ref never moved: nothing was half-updated. The local commit
     // (exports + files + manifest) stays pending and is delivered on retry.
+    // Working-tree residue from a failed push (untracked exports/files, or a
+    // pending local commit) is deliberately KEPT: the next push re-stages and
+    // delivers it, and an orphan export is never committed without its
+    // manifest entry. Nothing is silently lost (documented v1 choice).
     report.errors.push({ id: phase, error: errorMessage(err) })
     report.pushed = []
   }
@@ -372,6 +376,19 @@ export async function pull(deps: SyncDeps, input: PullInput): Promise<SyncReport
     for (const d of [...descendants, ...localTree.filter((s) => s.id === localId)]) {
       backups.set(d.id, await backupLocalSession(d.id))
     }
+    // TOCTOU re-check: a member may have STARTED running while we were
+    // exporting/backing up. Re-check the whole tree immediately before the
+    // destructive delete (delete cascades to children); refuse rather than
+    // delete anything running. The extra backups are harmless.
+    for (const member of localTree) {
+      if (await deps.isRunning(member.id)) {
+        report.skipped.push({
+          id: entry.sourceId,
+          reason: member.id === localId ? "running" : "running-descendant",
+        })
+        return
+      }
+    }
     await deps.deleteSession(localId) // clears the tree + message ids
     try {
       const { id } = await deps.importSession(exportFile, destDir)
@@ -406,10 +423,23 @@ export async function pull(deps: SyncDeps, input: PullInput): Promise<SyncReport
         dEntry === undefined ||
         (isSingleSafeComponent(dEntry.sourceId) && isSingleSafeComponent(dEntry.projectKey))
       try {
+        // A local child that EXISTS but is UNRECORDED for this machine
+        // (manifest localId absent or pointing elsewhere) must not be blindly
+        // overwritten by the cascade: compare its live `updated` against the
+        // incoming entry, the same conflict rule as top-level sessions.
+        // Newer local content is restored from backup, never clobbered.
+        const unrecordedLocalNewer =
+          dEntry !== undefined &&
+          dEntry.localId[deps.machineId] !== d.id &&
+          d.updated > dEntry.updated
         if (!dSafe) {
           report.errors.push({ id: dEntry!.sourceId, error: "unsafe manifest sourceId/projectKey for repo layout" })
           const { id } = await deps.importSession(backups.get(d.id)!, d.directory)
           recordImport(dEntry!, id)
+        } else if (unrecordedLocalNewer) {
+          const { id } = await deps.importSession(backups.get(d.id)!, d.directory)
+          recordImport(dEntry!, id)
+          report.skipped.push({ id: dEntry!.sourceId, reason: "local-newer" })
         } else if (dEntry !== undefined && dDir !== undefined && dCategory !== undefined && dCategory !== "localNewer") {
           // Incoming wins (fresh/updated) or is identical (unchanged): the
           // cascade cleared the local copy, so re-import the repo version.

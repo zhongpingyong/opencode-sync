@@ -7,13 +7,19 @@ import {
   GitError,
   NothingToCommitError,
   gitAdd,
+  gitCheckoutPaths,
   gitClone,
   gitCommit,
+  gitFetch,
   gitHasRemote,
   gitInit,
+  gitListDeleted,
   gitPull,
   gitPush,
+  gitRenameBranch,
+  gitResetMixed,
   gitSetRemote,
+  gitSetUpstream,
   gitStatus,
 } from "../../src/core/git"
 import type { RunFn } from "../../src/core/types"
@@ -201,4 +207,64 @@ test("gitAdd with empty paths rejects loudly without invoking git", async () => 
   const err = await rejection(gitAdd("/repos/project", [], fake))
   expect(err.message).toContain("no paths")
   expect(calls.length).toBe(0)
+})
+
+test("gitClone pre-checks the target's parent dir: clear error, no misleading spawn ENOENT", async () => {
+  const base = await tempDir("clone-parent")
+  const missingParent = join(base, "does-not-exist")
+  const { run: fake, calls } = fakeRun(ok(""))
+  const err = await rejection(gitClone("https://example.com/repo.git", join(missingParent, "repo"), fake))
+  expect(err.message).toContain(missingParent)
+  expect(err.message).toMatch(/parent directory does not exist/i)
+  expect(calls.length).toBe(0) // git was never spawned
+})
+
+test("init-adoption wrappers pass exact args to the injected run", async () => {
+  const { run: fake, calls } = fakeRun(ok(""))
+  const dir = "/repos/project"
+  await gitFetch(dir, fake)
+  await gitResetMixed(dir, "abc123", fake)
+  await gitRenameBranch(dir, "main", fake)
+  await gitSetUpstream(dir, "origin/main", fake)
+  expect(calls.map((c) => c.args)).toEqual([
+    ["fetch", "origin"],
+    ["reset", "--mixed", "abc123"],
+    ["branch", "-m", "main"],
+    ["branch", "--set-upstream-to=origin/main"],
+  ])
+  expect(calls.every((c) => c.cmd === "git" && c.opts?.cwd === dir)).toBe(true)
+})
+
+test("gitListDeleted parses NUL-separated paths; gitCheckoutPaths restores exactly them", async () => {
+  const { run: fake, calls } = fakeRun(ok("a.txt\0sub/b.txt\0"))
+  const dir = "/repos/project"
+  const deleted = await gitListDeleted(dir, fake)
+  expect(deleted).toEqual(["a.txt", "sub/b.txt"])
+  expect(calls[0].args).toEqual(["ls-files", "--deleted", "-z"])
+  await gitCheckoutPaths(dir, deleted, fake)
+  expect(calls[1].args).toEqual(["checkout", "--", "a.txt", "sub/b.txt"])
+})
+
+test("gitCheckoutPaths with an empty list never invokes git", async () => {
+  const { run: fake, calls } = fakeRun(ok(""))
+  await gitCheckoutPaths("/repos/project", [], fake)
+  expect(calls.length).toBe(0)
+})
+
+test("real git: mixed reset adopts history without touching local files; deleted-list restore works", async () => {
+  const dir = await tempDir("adopt")
+  await gitInit(dir)
+  await commitFile(dir, "tracked.txt", "remote version", "first")
+  const sha = (await run("git", ["rev-parse", "HEAD"], { cwd: dir })).stdout.trim()
+  // Simulate adoption state: a new local file plus a MISSING tracked file.
+  await writeFile(join(dir, "local.txt"), "precious", "utf8")
+  const { unlink } = await import("node:fs/promises")
+  await unlink(join(dir, "tracked.txt"))
+  await gitResetMixed(dir, sha)
+  expect(await readFile(join(dir, "local.txt"), "utf8")).toBe("precious")
+  const deleted = await gitListDeleted(dir)
+  expect(deleted).toEqual(["tracked.txt"])
+  await gitCheckoutPaths(dir, deleted)
+  expect(await readFile(join(dir, "tracked.txt"), "utf8")).toBe("remote version")
+  expect(await readFile(join(dir, "local.txt"), "utf8")).toBe("precious")
 })
