@@ -6,7 +6,7 @@ No cloud service, no account: your conversations live in your repo, under your c
 
 ## Requirements
 
-- **OpenCode v2.6.6 or newer** (minimum supported version).
+- **OpenCode V2 only, v2.6.6 or newer** (minimum supported version; not compatible with OpenCode V1).
 - **Git** on PATH (used for the central repo; SSH keys or a credential helper for remote auth).
 - **Bun** runtime (OpenCode's plugin host loads the TypeScript sources directly — no build step).
 - Cross-platform: Windows, macOS and Linux. Paths, PATH scanning and case-insensitive filesystems are handled per platform.
@@ -15,6 +15,14 @@ No cloud service, no account: your conversations live in your repo, under your c
 
 ```sh
 opencode plugin add github:zhongpingyong/opencode-sync
+```
+
+Or declare it in your `opencode.jsonc` (global `~/.config/opencode/opencode.jsonc` or a project-level file):
+
+```jsonc
+{
+  "plugins": ["github:zhongpingyong/opencode-sync"]
+}
 ```
 
 Working from your own fork? Replace `zhongpingyong` with your GitHub username.
